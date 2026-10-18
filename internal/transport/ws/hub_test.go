@@ -1,6 +1,7 @@
 package ws_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,7 +11,12 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/quietly-messenger/quietly-crypto/cryptocore"
+
 	"github.com/quietly-messenger/quietly-server/internal/api"
+	"github.com/quietly-messenger/quietly-server/internal/message"
+	"github.com/quietly-messenger/quietly-server/internal/storage/memory"
+	"github.com/quietly-messenger/quietly-server/internal/testutil"
 	"github.com/quietly-messenger/quietly-server/internal/transport/ws"
 )
 
@@ -114,6 +120,72 @@ func TestServeWSDeliversReplacesAndAcks(t *testing.T) {
 	}
 	if errFrame.Type != "error" || errFrame.Code != string(api.CodeInvalidPayload) {
 		t.Fatalf("unexpected error frame: %+v", errFrame)
+	}
+}
+
+// TestAckOverSocketQueuesReceipt pins the WS ack path for delivery receipts
+// (TASK-003 B): main.go wires hub.SetAck to message.Service.Ack, so an ack
+// frame on the socket must queue the receipt exactly like the HTTP ack. The
+// callback is wired to the real service here.
+func TestAckOverSocketQueuesReceipt(t *testing.T) {
+	store := memory.New()
+	limits := testutil.Limits()
+	alice := testutil.NewAccount(t, store, limits, "alice")
+	svc := message.New(store, limits)
+	ctx := context.Background()
+
+	tok := make([]byte, limits.ReceiptTokenBytes)
+	if err := cryptocore.RandomBytes(tok); err != nil {
+		t.Fatal(err)
+	}
+	m, err := svc.Submit(ctx, api.MessageSubmit{
+		V:            api.Version,
+		Recipient:    api.Recipient{UserID: alice.UserID, DeviceID: alice.DeviceID},
+		Sealed:       make([]byte, 32),
+		ReceiptToken: tok,
+	}, alice.Token, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hub := ws.NewHub(ws.Options{PingInterval: time.Hour, IdleTimeout: time.Minute})
+	hub.SetAck(func(userID string, deviceID int, id string) error {
+		return svc.Ack(ctx, userID, deviceID, id)
+	})
+	srv := serve(t, hub, alice.UserID, alice.DeviceID)
+
+	c, err := dial(t, srv, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close()
+	waitFor(t, "connection registered", func() bool { return hub.Connected(alice.UserID, alice.DeviceID) })
+
+	hub.NotifyMessage(alice.UserID, alice.DeviceID, api.Envelope{V: api.Version, ID: m.ID})
+	var f ws.Frame
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := c.ReadJSON(&f); err != nil {
+		t.Fatalf("read frame: %v", err)
+	}
+	if f.Type != "message" || f.Envelope == nil || f.Envelope.ID != m.ID {
+		t.Fatalf("unexpected frame: %+v", f)
+	}
+
+	if err := c.WriteJSON(ws.Frame{Type: "ack", V: api.Version, ID: m.ID}); err != nil {
+		t.Fatalf("write ack: %v", err)
+	}
+
+	var last *api.ReceiptsResponse
+	waitFor(t, "receipt queued by socket ack", func() bool {
+		resp, err := svc.FetchReceipts(ctx, api.ReceiptsFetchRequest{V: api.Version, Tokens: []api.Bytes{tok}}, time.Now())
+		if err != nil {
+			t.Fatalf("fetch receipts: %v", err)
+		}
+		last = resp
+		return len(resp.Receipts) == 1
+	})
+	if last.Receipts[0].MessageID != m.ID {
+		t.Fatalf("receipt message_id=%q want %q", last.Receipts[0].MessageID, m.ID)
 	}
 }
 

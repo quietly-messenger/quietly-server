@@ -49,6 +49,20 @@ type Store struct {
 	prekeys   map[deviceKey]map[uint32]*prekeyRecord
 	issuances map[issuanceKey]issuance
 	messages  map[string]*storage.Message
+	receipts  map[receiptKey]receiptRecord
+}
+
+// receiptKey addresses one delivered copy: the token hash plus the message id
+// (the UNIQUE(receipt_token_hash, message_id) key of the delivery_receipts
+// table).
+type receiptKey struct {
+	hash      [32]byte
+	messageID string
+}
+
+type receiptRecord struct {
+	createdAt time.Time // delivery time; echoed as delivered_at
+	fetchedAt time.Time // zero = never fetched
 }
 
 var _ storage.Store = (*Store)(nil)
@@ -64,6 +78,7 @@ func New() *Store {
 		prekeys:   make(map[deviceKey]map[uint32]*prekeyRecord),
 		issuances: make(map[issuanceKey]issuance),
 		messages:  make(map[string]*storage.Message),
+		receipts:  make(map[receiptKey]receiptRecord),
 	}
 }
 
@@ -88,6 +103,7 @@ func cloneDevice(d *storage.Device) *storage.Device {
 func cloneMessage(m *storage.Message) *storage.Message {
 	cp := *m
 	cp.Sealed = append([]byte(nil), m.Sealed...)
+	cp.ReceiptTokenHash = append([]byte(nil), m.ReceiptTokenHash...)
 	return &cp
 }
 
@@ -506,7 +522,83 @@ func (s *Store) AckMessage(_ context.Context, userID string, deviceID int, id st
 		return storage.ErrForbidden
 	}
 	delete(s.messages, id)
+	// Queue the delivery receipt in the same critical section as the delete,
+	// so a receipt exists exactly once and only after the message is gone
+	// (§12.16).
+	if len(m.ReceiptTokenHash) == 32 {
+		var k receiptKey
+		copy(k.hash[:], m.ReceiptTokenHash)
+		k.messageID = id
+		if _, dup := s.receipts[k]; !dup {
+			s.receipts[k] = receiptRecord{createdAt: s.now()}
+		}
+	}
 	return nil
+}
+
+// FetchReceipts mirrors the PostgreSQL implementation's observable semantics
+// (see storage.Store): pending rows only, ordered by (created_at, message_id),
+// marked fetched at now.
+func (s *Store) FetchReceipts(_ context.Context, tokenHashes [][]byte, now, redeliverAfter time.Time, limit int) ([]storage.DeliveryReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(tokenHashes) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	want := make(map[[32]byte]bool, len(tokenHashes))
+	for _, h := range tokenHashes {
+		if len(h) != 32 {
+			continue
+		}
+		var a [32]byte
+		copy(a[:], h)
+		want[a] = true
+	}
+	type picked struct {
+		k receiptKey
+		r receiptRecord
+	}
+	var rows []picked
+	for k, r := range s.receipts {
+		if !want[k.hash] {
+			continue
+		}
+		if !r.fetchedAt.IsZero() && r.fetchedAt.Before(redeliverAfter) {
+			continue // redelivery window closed
+		}
+		rows = append(rows, picked{k, r})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].r.createdAt.Equal(rows[j].r.createdAt) {
+			return rows[i].k.messageID < rows[j].k.messageID
+		}
+		return rows[i].r.createdAt.Before(rows[j].r.createdAt)
+	})
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	out := make([]storage.DeliveryReceipt, 0, len(rows))
+	for _, p := range rows {
+		r := s.receipts[p.k]
+		r.fetchedAt = now
+		s.receipts[p.k] = r
+		out = append(out, storage.DeliveryReceipt{MessageID: p.k.messageID, CreatedAt: p.r.createdAt})
+	}
+	return out, nil
+}
+
+// DeleteStaleReceipts mirrors the PostgreSQL sweeper (see storage.Store).
+func (s *Store) DeleteStaleReceipts(_ context.Context, fetchedBefore, createdBefore time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for k, r := range s.receipts {
+		if (!r.fetchedAt.IsZero() && r.fetchedAt.Before(fetchedBefore)) || r.createdAt.Before(createdBefore) {
+			delete(s.receipts, k)
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (s *Store) DeleteMessagesForDevice(_ context.Context, userID string, deviceID int) error {

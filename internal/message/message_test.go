@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quietly-messenger/quietly-crypto/cryptocore"
+
 	"github.com/quietly-messenger/quietly-server/internal/api"
 	"github.com/quietly-messenger/quietly-server/internal/config"
 	"github.com/quietly-messenger/quietly-server/internal/message"
@@ -255,4 +257,242 @@ func errCode(t *testing.T, err error) api.ErrorCode {
 	}
 	t.Fatalf("non-API error: %v", err)
 	return ""
+}
+
+// --- Delivery receipts (TASK-003 B, §12.16) ---
+
+// receiptToken returns n CSPRNG bytes to use as a receipt token.
+func receiptToken(t *testing.T, n int) api.Bytes {
+	t.Helper()
+	b := make([]byte, n)
+	if err := cryptocore.RandomBytes(b); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// submitReceiptToken submits a message for alice carrying tok and returns its
+// id.
+func submitReceiptToken(t *testing.T, svc *message.Service, alice *testutil.Fixture, tok api.Bytes, now time.Time) string {
+	t.Helper()
+	m, err := svc.Submit(context.Background(), api.MessageSubmit{
+		V:            api.Version,
+		Recipient:    api.Recipient{UserID: alice.UserID, DeviceID: alice.DeviceID},
+		Sealed:       make([]byte, 32),
+		ReceiptToken: tok,
+	}, alice.Token, now)
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	return m.ID
+}
+
+func fetchReceipts(t *testing.T, svc *message.Service, now time.Time, toks ...api.Bytes) *api.ReceiptsResponse {
+	t.Helper()
+	resp, err := svc.FetchReceipts(context.Background(), api.ReceiptsFetchRequest{V: api.Version, Tokens: toks}, now)
+	if err != nil {
+		t.Fatalf("fetch receipts: %v", err)
+	}
+	return resp
+}
+
+// TestDeliveryReceiptLifecycle pins B2/B4/B5: a receipt appears exactly once
+// when the token-bearing message is acked, is only readable with that token,
+// is re-served inside the redelivery window (lost-response recovery), and is
+// retired after the window closes.
+func TestDeliveryReceiptLifecycle(t *testing.T) {
+	_, svc, limits, alice, _ := newFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	tok := receiptToken(t, limits.ReceiptTokenBytes)
+
+	id := submitReceiptToken(t, svc, alice, tok, now)
+
+	// Nothing before the ack.
+	if resp := fetchReceipts(t, svc, now, tok); len(resp.Receipts) != 0 {
+		t.Fatalf("receipt before ack: %+v", resp.Receipts)
+	}
+
+	if err := svc.Ack(ctx, alice.UserID, alice.DeviceID, id); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+	resp := fetchReceipts(t, svc, now, tok)
+	if len(resp.Receipts) != 1 || resp.Receipts[0].MessageID != id {
+		t.Fatalf("receipts after ack: %+v", resp.Receipts)
+	}
+	if resp.Receipts[0].DeliveredAt <= 0 {
+		t.Fatalf("delivered_at = %d", resp.Receipts[0].DeliveredAt)
+	}
+
+	// Re-acking is idempotent and adds no second receipt; duplicate tokens in
+	// one request are deduplicated.
+	if err := svc.Ack(ctx, alice.UserID, alice.DeviceID, id); err != nil {
+		t.Fatalf("re-ack: %v", err)
+	}
+	if resp := fetchReceipts(t, svc, now, tok, tok, tok); len(resp.Receipts) != 1 {
+		t.Fatalf("deduped fetch returned %d receipts", len(resp.Receipts))
+	}
+
+	// The token is the capability: any other token learns nothing.
+	other := receiptToken(t, limits.ReceiptTokenBytes)
+	if resp := fetchReceipts(t, svc, now, other); len(resp.Receipts) != 0 {
+		t.Fatalf("foreign token returned %+v", resp.Receipts)
+	}
+
+	// Inside the redelivery window a lost response is re-served.
+	window := time.Duration(limits.ReceiptRedeliveryS) * time.Second
+	if resp := fetchReceipts(t, svc, now.Add(window-1*time.Second), tok); len(resp.Receipts) != 1 {
+		t.Fatalf("receipt not re-served inside the window: %+v", resp.Receipts)
+	}
+	// Once the window has closed since the last serve, it is retired.
+	if resp := fetchReceipts(t, svc, now.Add(2*window), tok); len(resp.Receipts) != 0 {
+		t.Fatalf("receipt served after the window: %+v", resp.Receipts)
+	}
+}
+
+// TestReceiptSweeperRetiresOnlyWhatIsDue pins B5: the sweeper deletes fetched
+// receipts whose redelivery window closed and unfetched receipts past
+// retention, and nothing else.
+func TestReceiptSweeperRetiresOnlyWhatIsDue(t *testing.T) {
+	store, svc, limits, alice, _ := newFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	tokFetched := receiptToken(t, limits.ReceiptTokenBytes)
+	idFetched := submitReceiptToken(t, svc, alice, tokFetched, now)
+	if err := svc.Ack(ctx, alice.UserID, alice.DeviceID, idFetched); err != nil {
+		t.Fatal(err)
+	}
+	if resp := fetchReceipts(t, svc, now, tokFetched); len(resp.Receipts) != 1 {
+		t.Fatalf("fetched receipt missing: %+v", resp.Receipts)
+	}
+
+	tokUnfetched := receiptToken(t, limits.ReceiptTokenBytes)
+	idUnfetched := submitReceiptToken(t, svc, alice, tokUnfetched, now)
+	if err := svc.Ack(ctx, alice.UserID, alice.DeviceID, idUnfetched); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sweep with the window long closed but retention wide open: only the
+	// fetched receipt goes.
+	n, err := store.DeleteStaleReceipts(ctx, now.Add(time.Minute), now.Add(-time.Duration(limits.ReceiptRetentionDays)*24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("swept %d receipts, want 1", n)
+	}
+	if resp := fetchReceipts(t, svc, now, tokFetched); len(resp.Receipts) != 0 {
+		t.Fatalf("fetched receipt survived the sweep: %+v", resp.Receipts)
+	}
+	if resp := fetchReceipts(t, svc, now, tokUnfetched); len(resp.Receipts) != 1 {
+		t.Fatalf("unfetched receipt missing: %+v", resp.Receipts)
+	}
+
+	// Now retention closes on everything and the rest goes too.
+	n, err = store.DeleteStaleReceipts(ctx, now.Add(time.Minute), now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("swept %d receipts, want 1", n)
+	}
+}
+
+// TestSubmitValidatesReceiptToken pins B1: the token is optional, and when
+// present must be exactly receipt_token_bytes long.
+func TestSubmitValidatesReceiptToken(t *testing.T) {
+	_, svc, limits, alice, _ := newFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	recipient := api.Recipient{UserID: alice.UserID, DeviceID: alice.DeviceID}
+
+	for _, n := range []int{1, 31, 33, limits.ReceiptTokenBytes + 1} {
+		_, err := svc.Submit(ctx, api.MessageSubmit{
+			V: api.Version, Recipient: recipient, Sealed: make([]byte, 32),
+			ReceiptToken: receiptToken(t, n),
+		}, alice.Token, now)
+		if code := errCode(t, err); code != api.CodeInvalidPayload {
+			t.Fatalf("token length %d: code=%q", n, code)
+		}
+	}
+
+	// Absent and zero-length are both fine (empty means "no receipt wanted").
+	for _, tok := range []api.Bytes{nil, {}} {
+		if _, err := svc.Submit(ctx, api.MessageSubmit{
+			V: api.Version, Recipient: recipient, Sealed: make([]byte, 32), ReceiptToken: tok,
+		}, alice.Token, now); err != nil {
+			t.Fatalf("submit without token: %v", err)
+		}
+	}
+}
+
+// TestFetchReceiptsValidation pins B2: empty is valid, malformed or oversized
+// token lists are invalid_payload, and unknown tokens simply match nothing.
+func TestFetchReceiptsValidation(t *testing.T) {
+	_, svc, limits, _, _ := newFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	if resp := fetchReceipts(t, svc, now); resp.V != api.Version || len(resp.Receipts) != 0 {
+		t.Fatalf("empty fetch: %+v", resp)
+	}
+
+	// Unknown (but well-formed) tokens match nothing.
+	if resp := fetchReceipts(t, svc, now, receiptToken(t, limits.ReceiptTokenBytes)); len(resp.Receipts) != 0 {
+		t.Fatalf("unknown token: %+v", resp.Receipts)
+	}
+
+	// Wrong token length in the list.
+	_, err := svc.FetchReceipts(ctx, api.ReceiptsFetchRequest{V: api.Version, Tokens: []api.Bytes{receiptToken(t, 31)}}, now)
+	if code := errCode(t, err); code != api.CodeInvalidPayload {
+		t.Fatalf("short token: code=%q", code)
+	}
+
+	// Over the per-request cap (deduplicating does not save an oversized list).
+	tooMany := make([]api.Bytes, limits.ReceiptFetchMax+1)
+	for i := range tooMany {
+		tooMany[i] = make([]byte, limits.ReceiptTokenBytes)
+	}
+	_, err = svc.FetchReceipts(ctx, api.ReceiptsFetchRequest{V: api.Version, Tokens: tooMany}, now)
+	if code := errCode(t, err); code != api.CodeInvalidPayload {
+		t.Fatalf("oversized list: code=%q", code)
+	}
+}
+
+// TestAckWithoutTokenAndUndeliveredCopiesLeaveNoReceipt pins B3: receipts exist
+// only for token-bearing messages that were actually acked.
+func TestAckWithoutTokenAndUndeliveredCopiesLeaveNoReceipt(t *testing.T) {
+	store, svc, limits, alice, _ := newFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	// Ack of a token-less message leaves nothing behind.
+	id := submitReceiptToken(t, svc, alice, nil, now)
+	if err := svc.Ack(ctx, alice.UserID, alice.DeviceID, id); err != nil {
+		t.Fatal(err)
+	}
+	if resp := fetchReceipts(t, svc, now, receiptToken(t, limits.ReceiptTokenBytes)); len(resp.Receipts) != 0 {
+		t.Fatalf("token-less ack produced %+v", resp.Receipts)
+	}
+
+	// A token-bearing message that expires undelivered produces no receipt.
+	tokExpired := receiptToken(t, limits.ReceiptTokenBytes)
+	submitReceiptToken(t, svc, alice, tokExpired, now)
+	if _, err := store.DeleteExpiredMessages(ctx, now.Add(time.Duration(limits.MessageTTLDays+1)*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if resp := fetchReceipts(t, svc, now, tokExpired); len(resp.Receipts) != 0 {
+		t.Fatalf("expiry produced %+v", resp.Receipts)
+	}
+
+	// Device revocation purges the queue without receipts.
+	tokRevoked := receiptToken(t, limits.ReceiptTokenBytes)
+	submitReceiptToken(t, svc, alice, tokRevoked, now)
+	if err := store.DeleteMessagesForDevice(ctx, alice.UserID, alice.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if resp := fetchReceipts(t, svc, now, tokRevoked); len(resp.Receipts) != 0 {
+		t.Fatalf("revocation produced %+v", resp.Receipts)
+	}
 }

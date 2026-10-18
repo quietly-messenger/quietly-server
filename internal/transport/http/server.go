@@ -35,6 +35,7 @@ type Server struct {
 	notify         Notifier
 	ipLimiter      *ratelimit.Limiter
 	bundleLimiter  *ratelimit.Limiter
+	receiptLimiter *ratelimit.Limiter
 	trustedProxies []*net.IPNet
 }
 
@@ -61,6 +62,7 @@ func NewServer(accounts *account.Service, devices *device.Service, messages *mes
 		notify:         notify,
 		ipLimiter:      ratelimit.New(float64(limits.RequestsPerMinute)/60.0, limits.RequestsPerMinute, 10000),
 		bundleLimiter:  ratelimit.New(float64(limits.BundleFetchPerHour)/3600.0, limits.BundleFetchPerHour, 10000),
+		receiptLimiter: ratelimit.New(float64(limits.ReceiptFetchPerHour)/3600.0, limits.ReceiptFetchPerHour, 10000),
 		trustedProxies: trustedProxies,
 	}
 }
@@ -99,6 +101,11 @@ func (s *Server) Router(store auth.DeviceStore, authSkew time.Duration, nonces *
 
 		// Message submission is unauthenticated; gated by delivery token.
 		r.Post("/messages", s.submitMessage)
+
+		// Delivery receipts are unauthenticated: the tokens are their own
+		// capability (§12.16), and binding a fetch to a device signature would
+		// tell the server which account owns the token.
+		r.Post("/receipts/fetch", s.fetchReceipts)
 	})
 
 	return r
@@ -423,6 +430,29 @@ func (s *Server) ackMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// fetchReceipts serves POST /v1/receipts/fetch (§12.16). Unauthenticated: the
+// receipt tokens are the capability, and metered per address like the other
+// anonymous endpoints. A response lost in transit is re-served inside the
+// redelivery window, so a client retry is always safe.
+func (s *Server) fetchReceipts(w http.ResponseWriter, r *http.Request) {
+	if !s.receiptLimiter.Allow("receipt:" + s.clientIP(r)) {
+		w.Header().Set("Retry-After", "3600")
+		api.WriteError(w, api.Errorf(api.CodeRateLimited, "receipt fetch limit reached"))
+		return
+	}
+	var req api.ReceiptsFetchRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		api.WriteError(w, err)
+		return
+	}
+	resp, err := s.messages.FetchReceipts(r.Context(), req, time.Now())
+	if err != nil {
+		api.WriteError(w, err)
+		return
+	}
+	api.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {

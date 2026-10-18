@@ -253,6 +253,7 @@ The nonce cache holds entries for `auth_skew_ms × 2`, which bounds it: a nonce 
 | `GET /v1/users/{username}` | none (TASK-001 C, §12.6) |
 | `GET /v1/devices/{user_id}/{device_id}/prekey-bundle` | none (TASK-001 C, §12.7) |
 | `GET /v1/devices/{user_id}/{device_id}/delivery-token` | none (TASK-001 C, §12.8) |
+| `POST /v1/receipts/fetch` | **none** — receipt tokens are the capability (§12.16) |
 | everything else | signed by an active device |
 
 `POST /v1/messages` is deliberately unauthenticated. Signing it would reveal the sender to the server and defeat sealed sender. The first-contact endpoints are unauthenticated for the same reason (§7.2.1): requiring a signature would tie the initiator's identity to the fetch and reintroduce the link C2 removes.
@@ -617,9 +618,12 @@ The only structure the server sees. It contains no sender, no message type, no s
 {
   "v": "quietly/1",
   "recipient": { "user_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "device_id": 1 },
-  "sealed": "AQ3kR9wY..."
+  "sealed": "AQ3kR9wY...",
+  "receipt_token": "5f8n1Q..."
 }
 ```
+
+`receipt_token` is **optional**. When present it is 32 random bytes the sender generates for this copy, encoding the same way as `sealed` (base64url, unpadded); the server stores only its SHA-256 and uses it to serve delivery receipts (§12.16). It is never echoed back, and a submission without it is exactly as valid.
 
 **Returned** to the recipient, with server-assigned fields added:
 
@@ -772,7 +776,7 @@ Authenticated by that device. Registers a UnifiedPush endpoint for wakeups.
 
 Response `202`: `{ "v": "quietly/1", "id": "01JQ8Z4K7VXN2M9P0T3RWY6C5B", "server_ts": 1785340801234 }`
 
-Errors about the **request**: `payload_too_large`, `rate_limited`, `version_mismatch`, `invalid_payload`.
+Errors about the **request**: `payload_too_large`, `rate_limited`, `version_mismatch`, `invalid_payload` (including a `receipt_token` that is not exactly `receipt_token_bytes` long). When a `receipt_token` is present, the server persists only its SHA-256 alongside the queued message; the raw token is never stored, logged, or echoed (§12.16).
 
 Errors about the **recipient**: exactly one code, `delivery_rejected` (403), covering *all* of — token absent, token wrong, token rotated, device unknown, device revoked, account deleted.
 
@@ -801,9 +805,37 @@ returned by this response.
 
 ### 12.15 `POST /v1/messages/{id}/ack`
 
-Authenticated. Deletes the message. Acking an unknown or already-acked id returns `204` — ack is idempotent, because a client retrying after a lost response must not see an error.
+Authenticated. Deletes the message. Acking an unknown or already-acked id returns `204` — ack is idempotent, because a client retrying after a lost response must not see an error. If the message carried a `receipt_token` (§12.13), the deletion and the queuing of a delivery receipt (§12.16) happen atomically; a message that is never acked produces no receipt, and a message that expires undelivered produces none either.
 
 Response `204`. Errors: `forbidden` if the message is not addressed to the calling device.
+
+### 12.16 `POST /v1/receipts/fetch`
+
+**Unauthenticated.** Lets a sender learn which of its copies were delivered, using the `receipt_token` values it attached to §12.13 submissions as capability tokens.
+
+Request:
+
+```json
+{ "v": "quietly/1", "tokens": [ "5f8n1Q...", "Bq9xT2..." ] }
+```
+
+- Each token is 32 bytes, encoded like `sealed`. The server stores and compares only SHA-256 hashes.
+- At most `receipt_fetch_max` (500) tokens per request; clients SHOULD batch no more than 100 at a time.
+- Each token MUST decode to exactly `receipt_token_bytes` (32) bytes; an empty array is valid and yields an empty response; duplicates are deduplicated. Anything else is `invalid_payload`.
+
+Response `200`:
+
+```json
+{ "v": "quietly/1", "receipts": [ { "message_id": "01JQ8Z4K7VXN2M9P0T3RWY6C5B", "delivered_at": 1785340801234 } ] }
+```
+
+`delivered_at` is the delivery (ack) time in Unix milliseconds. A receipt exists only for a submission that carried a token, appears only after the message is acked, and is served only to a caller who presents that token — the endpoint is not an oracle over other people's message ids.
+
+**Redelivery and retention.** A receipt is served on every fetch from the moment it is queued until `receipt_redelivery_s` (300 s) after the fetch that served it, so a response lost in transit is re-served on the next fetch (at-least-once); the client deduplicates by `message_id` and SHOULD stop asking for a token once it has seen its receipt. A receipt that is never fetched is deleted after `receipt_retention_days` (7 days); a fetched one is deleted once the redelivery window closes.
+
+**Privacy.** The receipt table carries no user or device identity: a row is addressed only by the token hash it was filed under, and the response never echoes a token. The endpoint is unauthenticated for the same reason as the first-contact endpoints (§7.2.1): requiring a signature would tie the account to the token and rebuild the sender → recipient link. It is metered per address (`receipt_fetch_per_hour`) like the other anonymous endpoints.
+
+**End-to-end meaning.** A receipt proves the server dequeued the copy because a device acked it; it is not a read receipt. A malicious server could fabricate receipts, and an acked message might never be displayed. Clients MUST treat it as a delivery signal only.
 
 ---
 
@@ -923,6 +955,11 @@ Error responses MUST NOT leak whether a username exists beyond what `user_not_fo
 | `ws_ping_interval_s` | 30 | client-initiated |
 | `ws_idle_timeout_s` | 90 | server closes after silence |
 | `delivery_token_bytes` | 32 | stored as SHA-256 |
+| `receipt_token_bytes` | 32 | per-copy `receipt_token` on §12.13 submissions; stored as SHA-256 |
+| `receipt_fetch_max` | 500 | max tokens per §12.16 request and receipts per response; clients batch ≤ 100 |
+| `receipt_fetch_per_hour` | 600 | per source address §12.16 limit |
+| `receipt_redelivery_s` | 300 | a fetched receipt is re-served for this long after each fetch, so lost responses recover |
+| `receipt_retention_days` | 7 | unfetched receipts are deleted after this |
 
 Every value marked as server config MUST be readable by clients where they need it (`pow_difficulty` via §12.1) or fail safely when exceeded.
 
@@ -1009,6 +1046,7 @@ The server **can** observe:
 The server **cannot** observe:
 
 - Who fetched a prekey bundle or delivery token for a target device — the requester is not recorded and the endpoints are unauthenticated (§12.7, TASK-001 C). The first-contact "who starts a conversation with whom" signal is gone at the protocol level.
+- Which account or device a delivery receipt belongs to (§12.16): receipts are addressed only by the submit-time token hash, fetched without authentication, and the response echoes only `message_id` and a timestamp. Tokens are per-copy, so receipts add no link between a sender's messages; like the queue itself, a malicious server can drop or forge them, and delivery timing is revealed to the sender by definition of the feature.
 - Message content, or anything derived from it.
 - The sender of any message (§10).
 - Whether a message is 1:1 or group, once groups exist (§10.2).

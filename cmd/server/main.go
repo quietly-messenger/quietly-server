@@ -98,7 +98,7 @@ func main() {
 		TLSConfig:         tlsCfg,
 	}
 
-	go ttlCleanup(ctx, store, time.Hour)
+	go ttlCleanup(ctx, store, time.Hour, cfg.Limits)
 
 	go func() {
 		slog.Info("listening", "addr", addr, "tls", tlsCfg != nil)
@@ -126,10 +126,11 @@ func netAddr(cfg *config.Config) string {
 }
 
 // ttlCleanup periodically deletes expired undelivered messages (§15:
-// message_ttl_days) and one-time-prekey issuance records that are past their
-// §7.2.1 idempotency window, so neither table grows without bound (audit F-02
-// residual).
-func ttlCleanup(ctx context.Context, store *postgres.Store, interval time.Duration) {
+// message_ttl_days), one-time-prekey issuance records that are past their
+// §7.2.1 idempotency window, and delivery receipts past their redelivery
+// window or retention (§12.16), so no table grows without bound (audit F-02
+// residual, TASK-003 B).
+func ttlCleanup(ctx context.Context, store *postgres.Store, interval time.Duration, limits config.Limits) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -151,6 +152,16 @@ func ttlCleanup(ctx context.Context, store *postgres.Store, interval time.Durati
 				slog.Warn("issuance cleanup", "error", err)
 			} else if pruned > 0 {
 				slog.Info("issuance cleanup", "deleted", pruned)
+			}
+			// Receipts: serve-again only inside the redelivery window, and
+			// never longer than retention even if the client keeps fetching.
+			swept, err := store.DeleteStaleReceipts(ctx,
+				now.Add(-time.Duration(limits.ReceiptRedeliveryS)*time.Second),
+				now.Add(-time.Duration(limits.ReceiptRetentionDays)*24*time.Hour))
+			if err != nil {
+				slog.Warn("receipt cleanup", "error", err)
+			} else if swept > 0 {
+				slog.Info("receipt cleanup", "deleted", swept)
 			}
 		}
 	}

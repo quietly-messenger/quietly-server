@@ -857,3 +857,140 @@ func TestUpdatePathsAndNotFound(t *testing.T) {
 		t.Fatalf("duplicate CreateUser: %v", err)
 	}
 }
+
+// TestDeliveryReceiptLifecycle covers TASK-003 B at the SQL layer: the receipt
+// appears atomically with the ack of a token-bearing message, is served only
+// to the matching token hash, is re-served inside the redelivery window, and is
+// swept when fetched-and-closed or past retention. Token-less messages, expiry,
+// and revocation produce nothing.
+func TestDeliveryReceiptLifecycle(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	u, d := mustAccount(t, st, "alice")
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	enqueue := func(hash []byte, sealed string) *storage.Message {
+		t.Helper()
+		m := &storage.Message{
+			RecipientUserID:   u.ID,
+			RecipientDeviceID: d.ID,
+			Sealed:            []byte(sealed),
+			ServerTS:          now,
+			TTLExpiresAt:      now.Add(time.Hour),
+			ReceiptTokenHash:  hash,
+		}
+		if err := st.EnqueueMessage(ctx, m); err != nil {
+			t.Fatalf("enqueue %q: %v", sealed, err)
+		}
+		return m
+	}
+	fetch := func(t *testing.T, hash []byte, at time.Time) []storage.DeliveryReceipt {
+		t.Helper()
+		got, err := st.FetchReceipts(ctx, [][]byte{hash}, at, at.Add(-5*time.Minute), 500)
+		if err != nil {
+			t.Fatalf("fetch receipts: %v", err)
+		}
+		return got
+	}
+
+	tok := rb(t, 32)
+	hash := sha256.Sum256(tok)
+	withReceipt := enqueue(hash[:], "with-receipt")
+	without := enqueue(nil, "no-receipt")
+
+	// Nothing before the ack, and a token-less ack queues nothing.
+	if got := fetch(t, hash[:], now); len(got) != 0 {
+		t.Fatalf("receipt before ack: %+v", got)
+	}
+	if err := st.AckMessage(ctx, u.ID, d.ID, without.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := fetch(t, hash[:], now); len(got) != 0 {
+		t.Fatalf("token-less ack produced %+v", got)
+	}
+
+	// The ack queues exactly one receipt; a second ack is ErrNotFound and
+	// queues no second receipt.
+	if err := st.AckMessage(ctx, u.ID, d.ID, withReceipt.ID); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+	if err := st.AckMessage(ctx, u.ID, d.ID, withReceipt.ID); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("double ack error = %v, want ErrNotFound", err)
+	}
+	got := fetch(t, hash[:], now)
+	if len(got) != 1 || got[0].MessageID != withReceipt.ID {
+		t.Fatalf("receipts after ack: %+v", got)
+	}
+	if got[0].CreatedAt.Before(now.Add(-time.Minute)) {
+		t.Fatalf("delivered_at %v is not near the ack", got[0].CreatedAt)
+	}
+
+	// A different token hash learns nothing.
+	other := sha256.Sum256(rb(t, 32))
+	if got := fetch(t, other[:], now); len(got) != 0 {
+		t.Fatalf("foreign hash returned %+v", got)
+	}
+
+	// Inside the redelivery window the receipt is served again (lost-response
+	// recovery); once the window has closed since the last serve, it is gone.
+	if got := fetch(t, hash[:], now.Add(100*time.Second)); len(got) != 1 {
+		t.Fatalf("receipt not re-served inside the window: %+v", got)
+	}
+	if got := fetch(t, hash[:], now.Add(100*time.Second+301*time.Second)); len(got) != 0 {
+		t.Fatalf("receipt served after the window: %+v", got)
+	}
+
+	// Sweeper: an unfetched receipt survives the fetched-window sweep but not
+	// retention.
+	tok2 := rb(t, 32)
+	hash2 := sha256.Sum256(tok2)
+	unfetched := enqueue(hash2[:], "unfetched")
+	if err := st.AckMessage(ctx, u.ID, d.ID, unfetched.ID); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.DeleteStaleReceipts(ctx, now.Add(10*time.Minute), now.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("DeleteStaleReceipts = %d, want 1 (the fetched receipt)", n)
+	}
+	if got := fetch(t, hash2[:], now); len(got) != 1 {
+		t.Fatalf("unfetched receipt swept early: %+v", got)
+	}
+	n, err = st.DeleteStaleReceipts(ctx, now.Add(10*time.Minute), now.Add(10*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("retention sweep = %d, want 1", n)
+	}
+	if got := fetch(t, hash2[:], now); len(got) != 0 {
+		t.Fatalf("receipt survived retention: %+v", got)
+	}
+
+	// Expiry and revocation purge queues without receipts.
+	tok3 := rb(t, 32)
+	hash3 := sha256.Sum256(tok3)
+	enqueue(hash3[:], "expires")
+	if n, err := st.DeleteExpiredMessages(ctx, now.Add(2*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("DeleteExpiredMessages = %d, %v", n, err)
+	}
+	if got := fetch(t, hash3[:], now); len(got) != 0 {
+		t.Fatalf("expiry produced %+v", got)
+	}
+
+	tok4 := rb(t, 32)
+	hash4 := sha256.Sum256(tok4)
+	enqueue(hash4[:], "revoked")
+	if err := st.DeleteMessagesForDevice(ctx, u.ID, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := fetch(t, hash4[:], now); len(got) != 0 {
+		t.Fatalf("revocation produced %+v", got)
+	}
+
+	if n := countRows(t, st, `SELECT count(*) FROM delivery_receipts`); n != 0 {
+		t.Fatalf("delivery_receipts left %d rows", n)
+	}
+}

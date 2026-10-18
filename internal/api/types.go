@@ -175,6 +175,28 @@ type MessageSubmit struct {
 	V         string    `json:"v"`
 	Recipient Recipient `json:"recipient"`
 	Sealed    Bytes     `json:"sealed"`
+	// ReceiptToken is optional (TASK-003 B): a per-copy capability that lets
+	// the sender learn, via POST /v1/receipts/fetch, that this copy was
+	// delivered. It is never echoed back and never stored in the clear.
+	ReceiptToken Bytes `json:"receipt_token,omitempty"`
+}
+
+// ReceiptsFetchRequest is the body of POST /v1/receipts/fetch (§12.16).
+type ReceiptsFetchRequest struct {
+	V      string  `json:"v"`
+	Tokens []Bytes `json:"tokens"`
+}
+
+// Receipt is one delivered-copy record in a §12.16 response.
+type Receipt struct {
+	MessageID   string `json:"message_id"`
+	DeliveredAt int64  `json:"delivered_at"`
+}
+
+// ReceiptsResponse is the 200 response of POST /v1/receipts/fetch (§12.16).
+type ReceiptsResponse struct {
+	V        string    `json:"v"`
+	Receipts []Receipt `json:"receipts"`
 }
 
 // MessageSubmitResponse is the 202 from POST /v1/messages (§12.13).

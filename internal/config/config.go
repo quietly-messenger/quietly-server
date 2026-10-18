@@ -54,6 +54,13 @@ type Limits struct {
 	RequestsPerMinute     int // per-IP general request limit
 	WsPingIntervalS       int // server control-ping cadence
 	WsIdleTimeoutS        int // close an idle socket after this
+
+	// Delivery receipts (TASK-003 B, §12.16).
+	ReceiptTokenBytes    int // per-copy receipt_token length on submit
+	ReceiptFetchMax      int // max tokens per fetch / receipts per response
+	ReceiptFetchPerHour  int // per-IP fetch limit
+	ReceiptRedeliveryS   int // redelivery window after a receipt is first served
+	ReceiptRetentionDays int // sweeper age for never-fetched receipts
 }
 
 // DefaultLimits returns the documented §15 defaults, so callers (and tests)
@@ -78,6 +85,12 @@ func DefaultLimits() Limits {
 		RequestsPerMinute:     120,
 		WsPingIntervalS:       30,
 		WsIdleTimeoutS:        90,
+
+		ReceiptTokenBytes:    32,
+		ReceiptFetchMax:      500,
+		ReceiptFetchPerHour:  600,
+		ReceiptRedeliveryS:   300,
+		ReceiptRetentionDays: 7,
 	}
 }
 
@@ -259,6 +272,21 @@ func LoadLimits() Limits {
 	}
 	if v := envInt("WS_IDLE_TIMEOUT_S"); v > 0 {
 		l.WsIdleTimeoutS = v
+	}
+	if v := envInt("RECEIPT_TOKEN_BYTES"); v > 0 {
+		l.ReceiptTokenBytes = v
+	}
+	if v := envInt("RECEIPT_FETCH_MAX"); v > 0 {
+		l.ReceiptFetchMax = v
+	}
+	if v := envInt("RECEIPT_FETCH_PER_HOUR"); v > 0 {
+		l.ReceiptFetchPerHour = v
+	}
+	if v := envInt("RECEIPT_REDELIVERY_S"); v > 0 {
+		l.ReceiptRedeliveryS = v
+	}
+	if v := envInt("RECEIPT_RETENTION_DAYS"); v > 0 {
+		l.ReceiptRetentionDays = v
 	}
 	return l
 }

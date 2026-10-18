@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/quietly-messenger/quietly-crypto/cryptocore"
 	"github.com/quietly-messenger/quietly-crypto/pow"
 
 	"github.com/quietly-messenger/quietly-server/internal/account"
@@ -338,6 +340,108 @@ func TestFirstContactFetchBudgets(t *testing.T) {
 	check(t, "lookup", budget(t, "/v1/users/bob"))
 	check(t, "token", budget(t, devicePath+"/delivery-token"))
 	check(t, "bundle", budget(t, devicePath+"/prekey-bundle"))
+}
+
+// TestDeliveryReceiptsEndpoint pins TASK-003 B end to end over HTTP: submit
+// with a receipt_token (unauthenticated), ack, then collect the receipt via
+// POST /v1/receipts/fetch — unauthenticated, with malformed input rejected and
+// unknown tokens yielding nothing.
+func TestDeliveryReceiptsEndpoint(t *testing.T) {
+	limits := testutil.Limits()
+	h, store := newRouter(t, limits)
+	bob := testutil.NewAccount(t, store, limits, "bob")
+
+	tok := make([]byte, limits.ReceiptTokenBytes)
+	if err := cryptocore.RandomBytes(tok); err != nil {
+		t.Fatal(err)
+	}
+
+	// Submit a message carrying a per-copy receipt token.
+	submit := testutil.JSONBody(t, api.MessageSubmit{
+		V:            api.Version,
+		Recipient:    api.Recipient{UserID: bob.UserID, DeviceID: bob.DeviceID},
+		Sealed:       []byte("sealed-bytes"),
+		ReceiptToken: tok,
+	})
+	req := mustRequest(t, http.MethodPost, "/v1/messages", submit)
+	req.Header.Set("X-Quietly-Version", api.Version)
+	req.Header.Set("X-Quietly-Delivery-Token", string(bob.Token))
+	w := testutil.Do(h, req)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("submit status=%d body=%s", w.Code, w.Body.String())
+	}
+	submitted := testutil.Decode[api.MessageSubmitResponse](t, w)
+
+	fetch := func(tokens []api.Bytes) *httptest.ResponseRecorder {
+		t.Helper()
+		body := testutil.JSONBody(t, api.ReceiptsFetchRequest{V: api.Version, Tokens: tokens})
+		return testutil.Do(h, mustRequest(t, http.MethodPost, "/v1/receipts/fetch", body))
+	}
+
+	// Before the ack: nothing.
+	if w := fetch([]api.Bytes{tok}); w.Code != http.StatusOK {
+		t.Fatalf("pre-ack fetch status=%d body=%s", w.Code, w.Body.String())
+	} else if got := testutil.Decode[api.ReceiptsResponse](t, w); len(got.Receipts) != 0 {
+		t.Fatalf("pre-ack receipts: %+v", got.Receipts)
+	}
+
+	// Bob acks; the receipt appears with the server's delivery time.
+	w = testutil.Do(h, testutil.SignedRequest(t, bob, testutil.RequestOpts{
+		Method: http.MethodPost, Path: "/v1/messages/" + submitted.ID + "/ack",
+	}))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("ack status=%d body=%s", w.Code, w.Body.String())
+	}
+	w = fetch([]api.Bytes{tok})
+	if w.Code != http.StatusOK {
+		t.Fatalf("fetch status=%d body=%s", w.Code, w.Body.String())
+	}
+	got := testutil.Decode[api.ReceiptsResponse](t, w)
+	if len(got.Receipts) != 1 || got.Receipts[0].MessageID != submitted.ID || got.Receipts[0].DeliveredAt <= 0 {
+		t.Fatalf("receipts: %+v", got.Receipts)
+	}
+
+	// Malformed requests are invalid_payload.
+	w = fetch([]api.Bytes{make([]byte, limits.ReceiptTokenBytes-1)})
+	if w.Code != http.StatusBadRequest || testutil.ErrorCode(t, w) != api.CodeInvalidPayload {
+		t.Fatalf("short token: status=%d code=%s", w.Code, testutil.ErrorCode(t, w))
+	}
+	tooMany := make([]api.Bytes, limits.ReceiptFetchMax+1)
+	for i := range tooMany {
+		tooMany[i] = make([]byte, limits.ReceiptTokenBytes)
+	}
+	w = fetch(tooMany)
+	if w.Code != http.StatusBadRequest || testutil.ErrorCode(t, w) != api.CodeInvalidPayload {
+		t.Fatalf("oversized list: status=%d code=%s", w.Code, testutil.ErrorCode(t, w))
+	}
+}
+
+// TestReceiptFetchBudget pins the §15 per-address meter on §12.16: its own
+// budget, independent of the other anonymous endpoints.
+func TestReceiptFetchBudget(t *testing.T) {
+	limits := testutil.Limits()
+	limits.ReceiptFetchPerHour = 2
+	h, _ := newRouter(t, limits)
+
+	body := testutil.JSONBody(t, api.ReceiptsFetchRequest{V: api.Version})
+	var codes []int
+	for i := 0; i < 3; i++ {
+		req := mustRequest(t, http.MethodPost, "/v1/receipts/fetch", body)
+		req.Header.Set("X-Forwarded-For", "9.9.9."+itoa(i)) // nil TRUSTED_PROXIES: must be ignored
+		w := testutil.Do(h, req)
+		codes = append(codes, w.Code)
+		if w.Code == http.StatusTooManyRequests {
+			if w.Header().Get("Retry-After") == "" {
+				t.Fatal("429 without Retry-After")
+			}
+			if code := testutil.ErrorCode(t, w); code != api.CodeRateLimited {
+				t.Fatalf("code=%s", code)
+			}
+		}
+	}
+	if codes[0] != http.StatusOK || codes[1] != http.StatusOK || codes[2] != http.StatusTooManyRequests {
+		t.Fatalf("statuses = %v, want [200 200 429]", codes)
+	}
 }
 
 func mustRequest(t *testing.T, method, path string, body []byte) *http.Request {

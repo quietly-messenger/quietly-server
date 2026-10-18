@@ -74,6 +74,16 @@ func (s *Service) Submit(ctx context.Context, req api.MessageSubmit, token []byt
 	if !validUUID(req.Recipient.UserID) {
 		return nil, api.Errorf(api.CodeDeliveryRejected, "delivery rejected")
 	}
+	// The optional receipt token is a per-copy capability (§12.16). An empty
+	// value is treated as absent; anything else must be exactly the
+	// configured length. Only its hash leaves this function.
+	var receiptHash []byte
+	if len(req.ReceiptToken) != 0 {
+		if len(req.ReceiptToken) != s.limits.ReceiptTokenBytes {
+			return nil, api.Errorf(api.CodeInvalidPayload, "receipt token must be %d bytes", s.limits.ReceiptTokenBytes)
+		}
+		receiptHash = tokenHash(req.ReceiptToken)
+	}
 
 	d, err := s.store.GetDevice(ctx, req.Recipient.UserID, req.Recipient.DeviceID)
 	if err != nil || d.RevokedAt != nil {
@@ -90,6 +100,7 @@ func (s *Service) Submit(ctx context.Context, req api.MessageSubmit, token []byt
 		ServerTS:          now,
 		NotBefore:         NotBefore(now, s.limits.DeliveryJitterMs, s.jitter),
 		TTLExpiresAt:      now.Add(time.Duration(s.limits.MessageTTLDays) * 24 * time.Hour),
+		ReceiptTokenHash:  receiptHash,
 	}
 	if err := s.store.EnqueueMessage(ctx, m); err != nil {
 		return nil, api.Errorf(api.CodeInternalError, "enqueue failed")
@@ -130,7 +141,9 @@ func (s *Service) Fetch(ctx context.Context, userID string, deviceID int, now ti
 	return resp, nil
 }
 
-// Ack deletes a delivered message, idempotently (§12.15).
+// Ack deletes a delivered message, idempotently (§12.15). When the message
+// carried a receipt token, the store queues a delivery receipt as part of the
+// same operation (§12.16).
 func (s *Service) Ack(ctx context.Context, userID string, deviceID int, id string) error {
 	err := s.store.AckMessage(ctx, userID, deviceID, id)
 	switch err {
@@ -141,6 +154,46 @@ func (s *Service) Ack(ctx context.Context, userID string, deviceID int, id strin
 	default:
 		return api.Errorf(api.CodeInternalError, "ack failed")
 	}
+}
+
+// FetchReceipts serves POST /v1/receipts/fetch (§12.16): the caller proves
+// possession of submit-time receipt tokens by presenting them, and learns which
+// of its messages were delivered. Tokens are validated, deduplicated, and
+// hashed here; only hashes reach storage. The response never echoes a token.
+func (s *Service) FetchReceipts(ctx context.Context, req api.ReceiptsFetchRequest, now time.Time) (*api.ReceiptsResponse, error) {
+	if len(req.Tokens) > s.limits.ReceiptFetchMax {
+		return nil, api.Errorf(api.CodeInvalidPayload, "too many receipt tokens")
+	}
+	resp := &api.ReceiptsResponse{V: api.Version}
+	if len(req.Tokens) == 0 {
+		return resp, nil
+	}
+	seen := make(map[string]bool, len(req.Tokens))
+	hashes := make([][]byte, 0, len(req.Tokens))
+	for _, t := range req.Tokens {
+		if len(t) != s.limits.ReceiptTokenBytes {
+			return nil, api.Errorf(api.CodeInvalidPayload, "receipt token must be %d bytes", s.limits.ReceiptTokenBytes)
+		}
+		h := tokenHash(t)
+		if seen[string(h)] {
+			continue
+		}
+		seen[string(h)] = true
+		hashes = append(hashes, h)
+	}
+
+	redeliverAfter := now.Add(-time.Duration(s.limits.ReceiptRedeliveryS) * time.Second)
+	rows, err := s.store.FetchReceipts(ctx, hashes, now, redeliverAfter, s.limits.ReceiptFetchMax)
+	if err != nil {
+		return nil, api.Errorf(api.CodeInternalError, "receipt fetch failed")
+	}
+	for _, r := range rows {
+		resp.Receipts = append(resp.Receipts, api.Receipt{
+			MessageID:   r.MessageID,
+			DeliveredAt: r.CreatedAt.UnixMilli(),
+		})
+	}
+	return resp, nil
 }
 
 // validUUID reports whether s has the canonical UUID string form.

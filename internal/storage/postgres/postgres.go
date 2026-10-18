@@ -7,6 +7,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"io"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -496,10 +497,14 @@ func (s *Store) EnqueueMessage(ctx context.Context, m *storage.Message) error {
 	if m.NotBefore.IsZero() {
 		m.NotBefore = m.ServerTS
 	}
+	var hash []byte
+	if len(m.ReceiptTokenHash) > 0 {
+		hash = m.ReceiptTokenHash
+	}
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO messages (id, recipient_user_id, recipient_device_id, sealed, server_ts, not_before, ttl_expires_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		m.ID, m.RecipientUserID, m.RecipientDeviceID, m.Sealed, m.ServerTS, m.NotBefore, m.TTLExpiresAt)
+		`INSERT INTO messages (id, recipient_user_id, recipient_device_id, sealed, server_ts, not_before, ttl_expires_at, receipt_token_hash)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		m.ID, m.RecipientUserID, m.RecipientDeviceID, m.Sealed, m.ServerTS, m.NotBefore, m.TTLExpiresAt, hash)
 	return err
 }
 
@@ -553,11 +558,21 @@ func (s *Store) PendingMessages(ctx context.Context, now time.Time, afterNotBefo
 }
 
 func (s *Store) AckMessage(ctx context.Context, userID string, deviceID int, id string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
+	// Row-lock the message so concurrent acks cannot both queue a receipt:
+	// the loser sees the row already deleted and gets ErrNotFound (§12.16).
 	var rid string
 	var rdev int
-	err := s.pool.QueryRow(ctx,
-		`SELECT recipient_user_id::text, recipient_device_id FROM messages WHERE id = $1`, id).
-		Scan(&rid, &rdev)
+	var hash []byte
+	err = tx.QueryRow(ctx,
+		`SELECT recipient_user_id::text, recipient_device_id, receipt_token_hash
+		 FROM messages WHERE id = $1 FOR UPDATE`, id).
+		Scan(&rid, &rdev, &hash)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return storage.ErrNotFound
 	}
@@ -567,8 +582,76 @@ func (s *Store) AckMessage(ctx context.Context, userID string, deviceID int, id 
 	if rid != userID || rdev != deviceID {
 		return storage.ErrForbidden
 	}
-	_, err = s.pool.Exec(ctx, `DELETE FROM messages WHERE id = $1`, id)
-	return err
+
+	if _, err := tx.Exec(ctx, `DELETE FROM messages WHERE id = $1`, id); err != nil {
+		return err
+	}
+	if len(hash) > 0 {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO delivery_receipts (receipt_token_hash, message_id) VALUES ($1, $2)
+			 ON CONFLICT (receipt_token_hash, message_id) DO NOTHING`, hash, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// FetchReceipts mirrors the memory implementation (see storage.Store): the CTE
+// locks the rows it serves so concurrent fetches mark disjoint sets fetched,
+// and the window predicate makes recently served rows eligible again until the
+// redelivery window closes (§12.16).
+func (s *Store) FetchReceipts(ctx context.Context, tokenHashes [][]byte, now, redeliverAfter time.Time, limit int) ([]storage.DeliveryReceipt, error) {
+	if len(tokenHashes) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx,
+		`WITH taken AS (
+		   SELECT id FROM delivery_receipts
+		   WHERE receipt_token_hash = ANY($2)
+		     AND (fetched_at IS NULL OR fetched_at >= $3)
+		   ORDER BY created_at, id
+		   LIMIT $4
+		   FOR UPDATE
+		 )
+		 UPDATE delivery_receipts r SET fetched_at = $1
+		 FROM taken WHERE r.id = taken.id
+		 RETURNING r.message_id, r.created_at`,
+		now, tokenHashes, redeliverAfter, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []storage.DeliveryReceipt
+	for rows.Next() {
+		var r storage.DeliveryReceipt
+		if err := rows.Scan(&r.MessageID, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].MessageID < out[j].MessageID
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+// DeleteStaleReceipts mirrors the memory sweeper (see storage.Store).
+func (s *Store) DeleteStaleReceipts(ctx context.Context, fetchedBefore, createdBefore time.Time) (int, error) {
+	tag, err := s.pool.Exec(ctx,
+		`DELETE FROM delivery_receipts
+		 WHERE (fetched_at IS NOT NULL AND fetched_at < $1) OR created_at < $2`,
+		fetchedBefore, createdBefore)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
 }
 
 func (s *Store) DeleteExpiredMessages(ctx context.Context, now time.Time) (int, error) {

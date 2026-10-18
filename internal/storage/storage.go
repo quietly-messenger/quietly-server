@@ -61,6 +61,18 @@ type Message struct {
 	ServerTS          time.Time
 	NotBefore         time.Time // release time for fetch/notify (§15 delivery_jitter_ms)
 	TTLExpiresAt      time.Time
+	// ReceiptTokenHash is the SHA-256 of the sender's optional per-copy
+	// receipt_token (§12.13), or nil when none was attached. A non-nil hash
+	// queues a delivery receipt when the message is acked (§12.16).
+	ReceiptTokenHash []byte
+}
+
+// DeliveryReceipt is a queued delivery receipt (§12.16). It carries no user or
+// device identity: it is addressed solely by the SHA-256 of the submit-time
+// receipt token, so possession of the token is the capability to read it.
+type DeliveryReceipt struct {
+	MessageID string
+	CreatedAt time.Time // delivery time; echoed as delivered_at
 }
 
 // Store is the persistence boundary. Implementations must be safe for
@@ -106,9 +118,24 @@ type Store interface {
 	// Messages
 	EnqueueMessage(ctx context.Context, m *Message) error
 	ListMessages(ctx context.Context, userID string, deviceID int, now time.Time, limit int) ([]Message, error)
+	// AckMessage deletes a delivered message, idempotently. When the message
+	// carried a receipt token, the deletion and the receipt insert happen in
+	// one step, so a receipt exists exactly once and only after the delete
+	// (TASK-003 B).
 	AckMessage(ctx context.Context, userID string, deviceID int, id string) error
 	DeleteMessagesForDevice(ctx context.Context, userID string, deviceID int) error
 	DeleteExpiredMessages(ctx context.Context, now time.Time) (int, error)
+	// FetchReceipts returns up to limit receipts addressed by any of the given
+	// token hashes that are pending at now — never fetched, or fetched no
+	// earlier than redeliverAfter — ordered by (created_at, message_id), and
+	// marks the returned rows fetched at now. A lost response is therefore
+	// re-served on a later fetch inside the redelivery window (at-least-once,
+	// §12.16).
+	FetchReceipts(ctx context.Context, tokenHashes [][]byte, now, redeliverAfter time.Time, limit int) ([]DeliveryReceipt, error)
+	// DeleteStaleReceipts removes receipts whose redelivery window has closed
+	// (fetched before fetchedBefore) or that exceed retention (created before
+	// createdBefore), reporting how many were removed (§12.16).
+	DeleteStaleReceipts(ctx context.Context, fetchedBefore, createdBefore time.Time) (int, error)
 	// PendingMessages returns up to limit messages whose release time is still
 	// in the future (not_before > now), ordered by (not_before, id) and
 	// strictly after the cursor (afterNotBefore, afterID) — pass the zero
