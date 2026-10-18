@@ -163,6 +163,14 @@ func ttlCleanup(ctx context.Context, store *postgres.Store, interval time.Durati
 			} else if swept > 0 {
 				slog.Info("receipt cleanup", "deleted", swept)
 			}
+			// Expired username holds have no further effect: registration
+			// treats them as absent, and pruning keeps the table small
+			// (§12.17).
+			if holds, err := store.PruneUsernameHolds(ctx, now); err != nil {
+				slog.Warn("username hold cleanup", "error", err)
+			} else if holds > 0 {
+				slog.Info("username hold cleanup", "deleted", holds)
+			}
 		}
 	}
 }

@@ -48,7 +48,7 @@ func (c ErrorCode) HTTPStatus() int {
 	switch c {
 	case CodeUsernameTaken, CodeDeviceLimitReached, CodePrekeyIDConflict, CodePrekeyLimitExceeded:
 		return http.StatusConflict
-	case CodeDeliveryRejected, CodeForbidden, CodeDeliveryTokenInvalid:
+	case CodeDeliveryRejected, CodeForbidden, CodeDeliveryTokenInvalid, CodeDeviceRevoked:
 		return http.StatusForbidden
 	case CodeDeviceUnknown, CodeUserNotFound:
 		return http.StatusNotFound

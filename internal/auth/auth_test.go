@@ -55,7 +55,7 @@ func TestMiddlewareAcceptsValidRequestAndRestoresBody(t *testing.T) {
 }
 
 func TestMiddlewareRejections(t *testing.T) {
-	h, _, f, _ := newHandler(t)
+	h, store, f, limits := newHandler(t)
 
 	t.Run("missing headers", func(t *testing.T) {
 		req := testutil.SignedRequest(t, f, testutil.RequestOpts{Method: "GET", Path: "/v1/devices"})
@@ -91,11 +91,25 @@ func TestMiddlewareRejections(t *testing.T) {
 
 	t.Run("unknown device", func(t *testing.T) {
 		other := *f
-		other.UserID = "00000000-0000-4000-8000-000000000000"
-		// Sign with alice's key but claim a nonexistent device.
+		other.DeviceID = 99 // alice exists; this device does not
 		req := testutil.SignedRequest(t, &other, testutil.RequestOpts{Method: "GET", Path: "/v1/devices"})
 		w := testutil.Do(h, req)
 		if code := testutil.ErrorCode(t, w); code != api.CodeDeviceUnknown {
+			t.Fatalf("code=%s status=%d", code, w.Code)
+		}
+	})
+
+	t.Run("device of a deleted account", func(t *testing.T) {
+		// The device row is gone with the account (§12.17); the call must
+		// read as revoked so the client wipes (S6) rather than retrying a
+		// transient error.
+		bob := testutil.NewAccount(t, store, limits, "bob")
+		if err := store.DeleteAccount(context.Background(), bob.UserID, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		req := testutil.SignedRequest(t, bob, testutil.RequestOpts{Method: "GET", Path: "/v1/devices"})
+		w := testutil.Do(h, req)
+		if code := testutil.ErrorCode(t, w); code != api.CodeDeviceRevoked {
 			t.Fatalf("code=%s status=%d", code, w.Code)
 		}
 	})

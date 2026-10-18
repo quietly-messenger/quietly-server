@@ -45,6 +45,7 @@ type Store struct {
 
 	users     map[string]*storage.User
 	usernames map[string]string
+	holdUntil map[string]time.Time // §12.17 username holds
 	devices   map[deviceKey]*storage.Device
 	prekeys   map[deviceKey]map[uint32]*prekeyRecord
 	issuances map[issuanceKey]issuance
@@ -74,6 +75,7 @@ func New() *Store {
 		ulid:      id.NewULID(),
 		users:     make(map[string]*storage.User),
 		usernames: make(map[string]string),
+		holdUntil: make(map[string]time.Time),
 		devices:   make(map[deviceKey]*storage.Device),
 		prekeys:   make(map[deviceKey]map[uint32]*prekeyRecord),
 		issuances: make(map[issuanceKey]issuance),
@@ -136,6 +138,12 @@ func (s *Store) CreateAccountWithDevice(_ context.Context, username string, d *s
 	if _, ok := s.usernames[username]; ok {
 		return nil, nil, storage.ErrConflict
 	}
+	// A deleted account's username stays reserved until its hold expires
+	// (§12.17). Checked here, under the same lock as the create, so it cannot
+	// race with a concurrent registration.
+	if until, ok := s.holdUntil[username]; ok && until.After(s.now()) {
+		return nil, nil, storage.ErrConflict
+	}
 	seen := make(map[uint32]bool, len(prekeys))
 	for _, p := range prekeys {
 		if seen[p.ID] {
@@ -188,6 +196,63 @@ func (s *Store) GetUser(_ context.Context, userID string) (*storage.User, error)
 	}
 	cp := *u
 	return &cp, nil
+}
+
+func (s *Store) UsernameHeld(_ context.Context, username string, now time.Time) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	until, ok := s.holdUntil[username]
+	return ok && until.After(now), nil
+}
+
+func (s *Store) DeleteAccount(_ context.Context, userID string, holdUntil time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[userID]
+	if !ok {
+		return nil // already deleted: idempotent
+	}
+	delete(s.users, userID)
+	delete(s.usernames, u.Username)
+	for k := range s.devices {
+		if k.userID == userID {
+			delete(s.devices, k)
+		}
+	}
+	for k := range s.prekeys {
+		if k.userID == userID {
+			delete(s.prekeys, k)
+		}
+	}
+	for k := range s.issuances {
+		if k.targetUserID == userID {
+			delete(s.issuances, k)
+		}
+	}
+	for id, m := range s.messages {
+		if m.RecipientUserID == userID {
+			delete(s.messages, id)
+		}
+	}
+	// Reserve the username, keeping the later of any existing hold and the
+	// new one (§12.17).
+	if until, ok := s.holdUntil[u.Username]; !ok || holdUntil.After(until) {
+		s.holdUntil[u.Username] = holdUntil
+	}
+	return nil
+}
+
+func (s *Store) PruneUsernameHolds(_ context.Context, before time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for username, until := range s.holdUntil {
+		if until.Before(before) {
+			delete(s.holdUntil, username)
+			n++
+		}
+	}
+	return n, nil
 }
 
 // --- Devices ---

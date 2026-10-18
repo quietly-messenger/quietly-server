@@ -126,3 +126,99 @@ func TestPrunePreKeyIssuances(t *testing.T) {
 		t.Fatalf("fresh issuance = %+v at %v, want id %d at %v", got, at, freshKey.ID, now)
 	}
 }
+
+// deleteTestDevice builds a device record; the store never validates crypto,
+// so zero-filled key material is enough.
+func deleteTestDevice() *storage.Device {
+	zeros := func() []byte { return make([]byte, 32) }
+	return &storage.Device{
+		IdentityKeyDH:     zeros(),
+		IdentityKeySig:    zeros(),
+		IdentityBinding:   make([]byte, 64),
+		SignedPreKeyID:    1,
+		SignedPreKey:      zeros(),
+		SignedPreKeySig:   make([]byte, 64),
+		DeliveryToken:     zeros(),
+		DeliveryTokenHash: zeros(),
+	}
+}
+
+// TestUsernameHoldLifecycle covers the §12.17 store semantics: deletion
+// cascades everything the account owns, reserves the username, registration
+// fails while the hold is live and succeeds once the store clock has passed
+// it, and the sweeper retires expired holds.
+func TestUsernameHoldLifecycle(t *testing.T) {
+	s := New()
+	ctx := context.Background()
+	base := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
+	s.SetNow(func() time.Time { return base })
+
+	u, d, err := s.CreateAccountWithDevice(ctx, "alice", deleteTestDevice(),
+		[]storage.OneTimePreKey{{ID: 1, PublicKey: make([]byte, 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnqueueMessage(ctx, &storage.Message{
+		ID: "m1", RecipientUserID: u.ID, RecipientDeviceID: d.ID,
+		Sealed: []byte("x"), ServerTS: base, TTLExpiresAt: base.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IssueOneTimePreKey(ctx, u.ID, d.ID, base); err != nil {
+		t.Fatal(err)
+	}
+
+	holdUntil := base.Add(30 * 24 * time.Hour)
+	if err := s.DeleteAccount(ctx, u.ID, holdUntil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Everything the account owned is gone.
+	if _, err := s.GetUserByUsername(ctx, "alice"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("user lookup error = %v, want ErrNotFound", err)
+	}
+	if _, err := s.GetDevice(ctx, u.ID, d.ID); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("device lookup error = %v, want ErrNotFound", err)
+	}
+	if n, err := s.CountAvailablePreKeys(ctx, u.ID, d.ID); err != nil || n != 0 {
+		t.Fatalf("available prekeys = %d, %v; want 0", n, err)
+	}
+	if _, _, err := s.GetPreKeyIssuance(ctx, u.ID, d.ID, base); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("issuance survived deletion: %v", err)
+	}
+	if msgs, err := s.ListMessages(ctx, u.ID, d.ID, base.Add(time.Hour), 10); err != nil || len(msgs) != 0 {
+		t.Fatalf("messages survived deletion: %v, %v", idsOf(msgs), err)
+	}
+
+	// While the hold is live the username reads as taken and cannot be
+	// re-registered.
+	if held, err := s.UsernameHeld(ctx, "alice", base); err != nil || !held {
+		t.Fatalf("UsernameHeld = %v, %v; want true", held, err)
+	}
+	if _, _, err := s.CreateAccountWithDevice(ctx, "alice", deleteTestDevice(), nil); !errors.Is(err, storage.ErrConflict) {
+		t.Fatalf("re-register under hold error = %v, want ErrConflict", err)
+	}
+
+	// Once the store clock passes the hold, registration succeeds.
+	s.SetNow(func() time.Time { return holdUntil.Add(time.Second) })
+	if held, err := s.UsernameHeld(ctx, "alice", holdUntil.Add(time.Second)); err != nil || held {
+		t.Fatalf("expired hold still live: %v, %v", held, err)
+	}
+	u2, _, err := s.CreateAccountWithDevice(ctx, "alice", deleteTestDevice(), nil)
+	if err != nil {
+		t.Fatalf("re-register after hold: %v", err)
+	}
+	if u2.ID == u.ID {
+		t.Fatal("re-registration reused the deleted user id")
+	}
+
+	// The sweeper retires the expired row.
+	if n, err := s.PruneUsernameHolds(ctx, holdUntil.Add(2*time.Second)); err != nil || n != 1 {
+		t.Fatalf("PruneUsernameHolds = %d, %v; want 1", n, err)
+	}
+
+	// Deleting a second time (the store no longer has the user) is a no-op.
+	if err := s.DeleteAccount(ctx, u.ID, holdUntil); err != nil {
+		t.Fatalf("re-delete: %v", err)
+	}
+}

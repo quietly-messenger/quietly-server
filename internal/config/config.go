@@ -61,6 +61,9 @@ type Limits struct {
 	ReceiptFetchPerHour  int // per-IP fetch limit
 	ReceiptRedeliveryS   int // redelivery window after a receipt is first served
 	ReceiptRetentionDays int // sweeper age for never-fetched receipts
+
+	// Account deletion (TASK-003 C, §12.17).
+	UsernameHoldDays int // username stays reserved after account deletion
 }
 
 // DefaultLimits returns the documented §15 defaults, so callers (and tests)
@@ -91,6 +94,8 @@ func DefaultLimits() Limits {
 		ReceiptFetchPerHour:  600,
 		ReceiptRedeliveryS:   300,
 		ReceiptRetentionDays: 7,
+
+		UsernameHoldDays: 30,
 	}
 }
 
@@ -287,6 +292,9 @@ func LoadLimits() Limits {
 	}
 	if v := envInt("RECEIPT_RETENTION_DAYS"); v > 0 {
 		l.ReceiptRetentionDays = v
+	}
+	if v := envInt("USERNAME_HOLD_DAYS"); v > 0 {
+		l.UsernameHoldDays = v
 	}
 	return l
 }

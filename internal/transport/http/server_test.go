@@ -2,6 +2,7 @@ package http_test
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -441,6 +442,100 @@ func TestReceiptFetchBudget(t *testing.T) {
 	}
 	if codes[0] != http.StatusOK || codes[1] != http.StatusOK || codes[2] != http.StatusTooManyRequests {
 		t.Fatalf("statuses = %v, want [200 200 429]", codes)
+	}
+}
+
+// TestDeleteAccountHTTP covers TASK-003 C end to end: any active device may
+// delete the account; afterwards every device of the account reads as revoked
+// (client S6 wipe), lookup and first-contact fetches are gone, the sender's
+// next copy is delivery_rejected, the queue is purged, and the username is
+// held against re-registration.
+func TestDeleteAccountHTTP(t *testing.T) {
+	limits := testutil.Limits()
+	h, store := newRouter(t, limits)
+	ctx := context.Background()
+
+	alice := testutil.NewAccount(t, store, limits, "alice")
+
+	// A second device, added the way POST /v1/devices would add it.
+	ik2, reg2 := testutil.Registration(t, limits.DeliveryTokenBytes, 1)
+	d2, prekeys2, err := device.New(store, limits).PrepareDevice(alice.UserID, reg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created2, err := store.CreateDevice(ctx, d2, prekeys2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice2 := &testutil.Fixture{UserID: alice.UserID, DeviceID: created2.ID, Keys: ik2, Token: reg2.DeliveryToken, Reg: reg2}
+
+	// A message waits for alice's device 1.
+	submit := testutil.JSONBody(t, api.MessageSubmit{
+		V:         api.Version,
+		Recipient: api.Recipient{UserID: alice.UserID, DeviceID: alice.DeviceID},
+		Sealed:    []byte("sealed-bytes"),
+	})
+	queue := func() *httptest.ResponseRecorder {
+		req := mustRequest(t, http.MethodPost, "/v1/messages", submit)
+		req.Header.Set("X-Quietly-Version", api.Version)
+		req.Header.Set("X-Quietly-Delivery-Token", string(alice.Token))
+		return testutil.Do(h, req)
+	}
+	if w := queue(); w.Code != http.StatusAccepted {
+		t.Fatalf("submit status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// Device 2 deletes the account; any active device may.
+	w := testutil.Do(h, testutil.SignedRequest(t, alice2, testutil.RequestOpts{Method: http.MethodDelete, Path: "/v1/accounts"}))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("delete status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// Both devices read as revoked on their next signed call.
+	for name, f := range map[string]*testutil.Fixture{"deleting device": alice2, "other device": alice} {
+		w := testutil.Do(h, testutil.SignedRequest(t, f, testutil.RequestOpts{Method: http.MethodGet, Path: "/v1/devices"}))
+		if w.Code != http.StatusForbidden || testutil.ErrorCode(t, w) != api.CodeDeviceRevoked {
+			t.Fatalf("%s: status=%d code=%s", name, w.Code, testutil.ErrorCode(t, w))
+		}
+	}
+
+	// The account is invisible to first contact.
+	w = testutil.Do(h, mustRequest(t, http.MethodGet, "/v1/users/alice", nil))
+	if w.Code != http.StatusNotFound || testutil.ErrorCode(t, w) != api.CodeUserNotFound {
+		t.Fatalf("lookup status=%d code=%s", w.Code, testutil.ErrorCode(t, w))
+	}
+	devicePath := "/v1/devices/" + alice.UserID + "/" + itoa(alice.DeviceID)
+	for _, path := range []string{devicePath + "/prekey-bundle", devicePath + "/delivery-token"} {
+		if w := testutil.Do(h, mustRequest(t, http.MethodGet, path, nil)); w.Code != http.StatusNotFound {
+			t.Fatalf("%s status=%d body=%s", path, w.Code, w.Body.String())
+		}
+	}
+
+	// The queued message is purged and the sender's next copy collapses to
+	// delivery_rejected like every other recipient-state failure.
+	if msgs, err := store.ListMessages(ctx, alice.UserID, alice.DeviceID, time.Now(), 10); err != nil || len(msgs) != 0 {
+		t.Fatalf("messages survived deletion: %d, %v", len(msgs), err)
+	}
+	w = queue()
+	if w.Code != http.StatusForbidden || testutil.ErrorCode(t, w) != api.CodeDeliveryRejected {
+		t.Fatalf("post-delete submit status=%d code=%s", w.Code, testutil.ErrorCode(t, w))
+	}
+
+	// The username is held: re-registration reads as taken even though no
+	// user row exists.
+	ts := time.Now().UnixMilli()
+	body := testutil.JSONBody(t, api.AccountRequest{
+		V:        api.Version,
+		Username: "alice",
+		POW:      api.POW{TimestampMs: ts, Nonce: pow.Solve("alice", ts, limits.PowDifficulty)},
+		Device:   reg2,
+	})
+	w = testutil.Do(h, mustRequest(t, http.MethodPost, "/v1/accounts", body))
+	if w.Code != http.StatusConflict || testutil.ErrorCode(t, w) != api.CodeUsernameTaken {
+		t.Fatalf("re-register status=%d code=%s", w.Code, testutil.ErrorCode(t, w))
+	}
+	if held, err := store.UsernameHeld(ctx, "alice", time.Now()); err != nil || !held {
+		t.Fatalf("UsernameHeld after delete = %v, %v; want true", held, err)
 	}
 }
 

@@ -84,6 +84,22 @@ type Store interface {
 	CreateAccountWithDevice(ctx context.Context, username string, d *Device, prekeys []OneTimePreKey) (*User, *Device, error)
 	GetUserByUsername(ctx context.Context, username string) (*User, error)
 	GetUser(ctx context.Context, userID string) (*User, error)
+	// UsernameHeld reports whether username is under a deletion hold at now,
+	// i.e. its account was deleted less than the hold period ago (§12.17).
+	// Callers use it as a pre-work availability check; the authoritative
+	// check is inside CreateAccountWithDevice.
+	UsernameHeld(ctx context.Context, username string, now time.Time) (bool, error)
+	// DeleteAccount hard-deletes the account in one step: the user row and
+	// everything that cascades from it (devices, their one-time prekeys and
+	// queued messages), plus the §7.2.1 prekey-issuance rows, which have no
+	// foreign key and must be purged explicitly. It then reserves the username
+	// until holdUntil, keeping the later of any existing hold and holdUntil.
+	// Deleting an already-deleted account is a no-op (idempotent).
+	DeleteAccount(ctx context.Context, userID string, holdUntil time.Time) error
+	// PruneUsernameHolds deletes holds that expired before the given time and
+	// reports how many were removed, so the table cannot grow without bound
+	// (§12.17).
+	PruneUsernameHolds(ctx context.Context, before time.Time) (int, error)
 
 	// Devices
 	CreateDevice(ctx context.Context, d *Device, prekeys []OneTimePreKey) (*Device, error)

@@ -44,11 +44,21 @@ func (s *Service) Create(ctx context.Context, req api.AccountRequest) (*api.Acco
 		return nil, api.Errorf(api.CodeUsernameInvalid, "username must be 3-32 chars of [a-z0-9_]")
 	}
 
-	// Check availability before spending any work on PoW (§4.2).
+	// Check availability before spending any work on PoW (§4.2). Held
+	// usernames (a deleted account inside its reservation period, §12.17)
+	// read as taken; the storage layer re-checks inside the create, which is
+	// the source of truth.
 	if _, err := s.store.GetUserByUsername(ctx, req.Username); err == nil {
 		return nil, api.Errorf(api.CodeUsernameTaken, "username taken")
 	} else if err != storage.ErrNotFound {
 		return nil, api.Errorf(api.CodeInternalError, "username lookup failed")
+	}
+	held, err := s.store.UsernameHeld(ctx, req.Username, time.Now())
+	if err != nil {
+		return nil, api.Errorf(api.CodeInternalError, "username lookup failed")
+	}
+	if held {
+		return nil, api.Errorf(api.CodeUsernameTaken, "username taken")
 	}
 
 	now := time.Now().UnixMilli()
@@ -78,6 +88,17 @@ func (s *Service) Create(ctx context.Context, req api.AccountRequest) (*api.Acco
 		DeviceID: createdDevice.ID,
 		Username: createdUser.Username,
 	}, nil
+}
+
+// Delete removes the account and every device, queued message, and one-time
+// prekey it owns, then reserves the username for limits.UsernameHoldDays
+// (§12.17). Deleting an already-deleted account succeeds.
+func (s *Service) Delete(ctx context.Context, userID string) error {
+	holdUntil := time.Now().Add(time.Duration(s.limits.UsernameHoldDays) * 24 * time.Hour)
+	if err := s.store.DeleteAccount(ctx, userID, holdUntil); err != nil {
+		return api.Errorf(api.CodeInternalError, "account deletion failed")
+	}
+	return nil
 }
 
 // Lookup resolves a username to its routing identity and active devices (§12.6).

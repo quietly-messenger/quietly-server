@@ -83,6 +83,61 @@ func (s *Store) GetUser(ctx context.Context, userID string) (*storage.User, erro
 	return &u, nil
 }
 
+func (s *Store) UsernameHeld(ctx context.Context, username string, now time.Time) (bool, error) {
+	var held bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM username_holds WHERE username = $1 AND until > $2)`,
+		username, now,
+	).Scan(&held)
+	return held, err
+}
+
+// DeleteAccount hard-deletes the account and purges the tables the cascade
+// cannot reach, then reserves the username (§12.17). It is atomic and
+// idempotent: two devices deleting the same account concurrently produce one
+// deletion, and the loser is a no-op.
+func (s *Store) DeleteAccount(ctx context.Context, userID string, holdUntil time.Time) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
+	// Row-lock the user so concurrent deletes serialize on it.
+	var username string
+	err = tx.QueryRow(ctx, `SELECT username FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(&username)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil // already deleted: idempotent
+	}
+	if err != nil {
+		return err
+	}
+
+	// Users cascade to devices, one_time_prekeys and messages (0001 FKs).
+	if _, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, userID); err != nil {
+		return err
+	}
+	// prekey_issuances has no foreign key (0003) and must be purged here.
+	if _, err := tx.Exec(ctx, `DELETE FROM prekey_issuances WHERE target_user_id = $1`, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO username_holds (username, until) VALUES ($1, $2)
+		 ON CONFLICT (username) DO UPDATE SET until = GREATEST(username_holds.until, EXCLUDED.until)`,
+		username, holdUntil); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) PruneUsernameHolds(ctx context.Context, before time.Time) (int, error) {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM username_holds WHERE until < $1`, before)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
 // CreateAccountWithDevice creates an account and its device 1 in a single
 // transaction, so a partial failure cannot leave a deviceless account (audit
 // F-10).
@@ -100,10 +155,18 @@ func (s *Store) CreateAccountWithDevice(ctx context.Context, username string, d 
 
 	var u storage.User
 	err = tx.QueryRow(ctx,
-		`INSERT INTO users (id, username) VALUES ($1, $2)
+		`INSERT INTO users (id, username)
+		 SELECT $1, $2
+		 WHERE NOT EXISTS (SELECT 1 FROM username_holds WHERE username = $2 AND until > now())
 		 RETURNING id::text, username, created_at`,
 		uid, username,
 	).Scan(&u.ID, &u.Username, &u.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The only way this insert produces no row is an active §12.17 hold
+		// on the username; surface it as the same conflict a taken username
+		// raises.
+		return nil, nil, storage.ErrConflict
+	}
 	if err != nil {
 		return nil, nil, mapErr(err)
 	}

@@ -97,6 +97,12 @@ An account therefore cannot gain a device without an existing device consenting.
 
 Revocation is a soft delete. A revoked device keeps its row, stops appearing in lookups and prekey bundles, has its requests rejected with `device_revoked`, and has its queued messages deleted. Its `device_id` is never reissued.
 
+### 2.3 Account deletion
+
+Any active device of an account can delete the whole account (`DELETE /v1/accounts`, §12.17). Deletion is immediate and irreversible: the user row, every device, every one-time prekey, and every message waiting for delivery are removed in one step, and the username is reserved for `username_hold_days` (30) before it can be registered again.
+
+Devices of a deleted account receive `device_revoked` on their next signed call — the same signal a revocation produces, so clients wipe local key material and history rather than retrying. Messages addressed to the account fail with `delivery_rejected` (§12.13). Receipts already queued for senders of delivered messages are not deleted: they carry no account identity and are readable only with the sender's token (§12.16), so they simply expire through their normal sweep.
+
 ---
 
 ## 3. Cryptographic primitives
@@ -686,7 +692,7 @@ Response `201`:
 { "v": "quietly/1", "user_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "device_id": 1, "username": "alice" }
 ```
 
-Errors: `username_invalid`, `username_taken`, `pow_stale`, `pow_invalid`, `signature_invalid`, `rate_limited`.
+Errors: `username_invalid`, `username_taken` (also returned while the username is under a deletion hold, §12.17), `pow_stale`, `pow_invalid`, `signature_invalid`, `rate_limited`.
 
 ### 12.3 `POST /v1/devices`
 
@@ -837,6 +843,21 @@ Response `200`:
 
 **End-to-end meaning.** A receipt proves the server dequeued the copy because a device acked it; it is not a read receipt. A malicious server could fabricate receipts, and an acked message might never be displayed. Clients MUST treat it as a delivery signal only.
 
+### 12.17 `DELETE /v1/accounts`
+
+Authenticated by any **active** device of the account (§5). Deletes the account atomically: the user row, every device, every one-time prekey, every queued message, and the §7.2.1 prekey-issuance records. The username is then held for `username_hold_days` (30 days): during the hold, registration for that username fails with `username_taken`, and `GET /v1/users/{username}` returns `user_not_found` like any unknown username.
+
+Response `204`, empty body.
+
+Effects:
+
+- Every device of the account — including the caller — receives `device_revoked` (403) on its next signed request, and clients MUST wipe local state in response (the same handling as a revocation). A lost delete response therefore recovers cleanly: the retry itself fails `device_revoked`, which tells the client the account is gone.
+- First-contact fetches for the account's devices fail as unknown.
+- Copies submitted to the account afterwards fail `delivery_rejected` (§12.13); copies already queued are deleted immediately.
+- Delivery receipts (§12.16) already queued are unaffected: they are addressed only by the sender's tokens, carry no user identity, and expire through their normal sweep.
+
+Deletion is all-or-nothing: there is no partial state where the account is gone but its username is still registrable. There is no undo, no recovery period, and no way to cancel a deletion once it returns `204`.
+
 ---
 
 ## 13. WebSocket protocol
@@ -960,6 +981,7 @@ Error responses MUST NOT leak whether a username exists beyond what `user_not_fo
 | `receipt_fetch_per_hour` | 600 | per source address §12.16 limit |
 | `receipt_redelivery_s` | 300 | a fetched receipt is re-served for this long after each fetch, so lost responses recover |
 | `receipt_retention_days` | 7 | unfetched receipts are deleted after this |
+| `username_hold_days` | 30 | a deleted account's username stays reserved for this long before release (§12.17) |
 
 Every value marked as server config MUST be readable by clients where they need it (`pow_difficulty` via §12.1) or fail safely when exceeded.
 

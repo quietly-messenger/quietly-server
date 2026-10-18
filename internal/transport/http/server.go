@@ -80,6 +80,7 @@ func (s *Server) Router(store auth.DeviceStore, authSkew time.Duration, nonces *
 		// Device-authenticated routes.
 		r.Group(func(r chi.Router) {
 			r.Use(authMW)
+			r.Delete("/accounts", s.deleteAccount)
 			r.Post("/devices", s.registerDevice)
 			r.Get("/devices", s.listDevices)
 			r.Delete("/devices/{device_id}", s.revokeDevice)
@@ -426,6 +427,19 @@ func (s *Server) fetchMessages(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ackMessage(w http.ResponseWriter, r *http.Request) {
 	dev := auth.DeviceFrom(r.Context())
 	if err := s.messages.Ack(r.Context(), dev.UserID, dev.ID, chi.URLParam(r, "id")); err != nil {
+		api.WriteError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// deleteAccount serves DELETE /v1/accounts (§12.17) for any active device of
+// the account. The whole account — devices, prekeys, queued messages — is gone
+// after this returns 204; the remaining devices discover it on their next
+// signed call as device_revoked.
+func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
+	dev := auth.DeviceFrom(r.Context())
+	if err := s.accounts.Delete(r.Context(), dev.UserID); err != nil {
 		api.WriteError(w, err)
 		return
 	}

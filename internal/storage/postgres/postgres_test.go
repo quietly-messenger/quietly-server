@@ -994,3 +994,108 @@ func TestDeliveryReceiptLifecycle(t *testing.T) {
 		t.Fatalf("delivery_receipts left %d rows", n)
 	}
 }
+
+// TestDeleteAccountHoldAndCascade covers TASK-003 C at the SQL layer: deletion
+// removes the user and everything that cascades from it (devices, one-time
+// prekeys, queued messages) plus the FK-less prekey-issuance rows, reserves
+// the username, blocks re-registration until the hold passes, and is
+// idempotent.
+func TestDeleteAccountHoldAndCascade(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	u, d, err := st.CreateAccountWithDevice(ctx, "alice", testDevice(t),
+		[]storage.OneTimePreKey{{ID: 1, PublicKey: rb(t, 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second device, so the cascade is exercised on more than one row.
+	d2 := testDevice(t)
+	d2.UserID = u.ID
+	d2.ID = 0
+	if _, err := st.CreateDevice(ctx, d2, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := time.Now().UTC()
+	if err := st.EnqueueMessage(ctx, &storage.Message{
+		RecipientUserID: u.ID, RecipientDeviceID: d.ID,
+		Sealed: []byte("x"), ServerTS: ts, TTLExpiresAt: ts.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.IssueOneTimePreKey(ctx, u.ID, d.ID, ts.Truncate(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	holdUntil := ts.Add(30 * 24 * time.Hour)
+	if err := st.DeleteAccount(ctx, u.ID, holdUntil); err != nil {
+		t.Fatalf("delete account: %v", err)
+	}
+
+	// User, devices, prekeys, messages, issuances: all gone.
+	if _, err := st.GetUserByUsername(ctx, "alice"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("user lookup error = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetDevice(ctx, u.ID, d.ID); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("device lookup error = %v, want ErrNotFound", err)
+	}
+	for _, q := range []struct {
+		name  string
+		query string
+	}{
+		{"devices", `SELECT count(*) FROM devices WHERE user_id = $1`},
+		{"one_time_prekeys", `SELECT count(*) FROM one_time_prekeys WHERE device_user_id = $1`},
+		{"messages", `SELECT count(*) FROM messages WHERE recipient_user_id = $1`},
+		{"prekey_issuances", `SELECT count(*) FROM prekey_issuances WHERE target_user_id = $1`},
+	} {
+		if n := countRows(t, st, q.query, u.ID); n != 0 {
+			t.Fatalf("%s survived deletion: %d rows", q.name, n)
+		}
+	}
+
+	// The hold blocks re-registration; a never-existing account is a no-op.
+	if held, err := st.UsernameHeld(ctx, "alice", ts); err != nil || !held {
+		t.Fatalf("UsernameHeld = %v, %v; want true", held, err)
+	}
+	if _, _, err := st.CreateAccountWithDevice(ctx, "alice", testDevice(t), nil); !errors.Is(err, storage.ErrConflict) {
+		t.Fatalf("re-register under hold error = %v, want ErrConflict", err)
+	}
+	if err := st.DeleteAccount(ctx, "00000000-0000-4000-8000-000000000000", holdUntil); err != nil {
+		t.Fatalf("delete of an unknown account = %v, want nil", err)
+	}
+
+	// Advance the hold into the past: registration succeeds again.
+	if _, err := st.pool.Exec(ctx, `UPDATE username_holds SET until = now() - interval '1 second' WHERE username = 'alice'`); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := st.UsernameHeld(ctx, "alice", time.Now()); err != nil || held {
+		t.Fatalf("expired hold still live: %v, %v", held, err)
+	}
+	u2, _, err := st.CreateAccountWithDevice(ctx, "alice", testDevice(t), nil)
+	if err != nil {
+		t.Fatalf("re-register after hold: %v", err)
+	}
+	if u2.ID == u.ID {
+		t.Fatal("re-registration reused the deleted user id")
+	}
+
+	// Deleting again takes the later of the old and new holds (GREATEST).
+	if err := st.DeleteAccount(ctx, u2.ID, ts.Add(48*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := st.UsernameHeld(ctx, "alice", ts.Add(24*time.Hour)); err != nil || !held {
+		t.Fatalf("hold until +48h not honored at +24h: %v, %v", held, err)
+	}
+	if held, err := st.UsernameHeld(ctx, "alice", ts.Add(72*time.Hour)); err != nil || held {
+		t.Fatalf("hold honored past its window: %v, %v", held, err)
+	}
+
+	// The sweeper retires the expired hold and the username frees up.
+	if n, err := st.PruneUsernameHolds(ctx, ts.Add(72*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("PruneUsernameHolds = %d, %v; want 1", n, err)
+	}
+	if _, _, err := st.CreateAccountWithDevice(ctx, "alice", testDevice(t), nil); err != nil {
+		t.Fatalf("re-register after prune: %v", err)
+	}
+}

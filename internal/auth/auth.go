@@ -24,6 +24,9 @@ import (
 // DeviceStore is the subset of storage the middleware needs.
 type DeviceStore interface {
 	GetDevice(ctx context.Context, userID string, deviceID int) (*storage.Device, error)
+	// GetUser distinguishes "device never existed" from "account deleted
+	// (§12.17)": the latter must surface as device_revoked so clients wipe.
+	GetUser(ctx context.Context, userID string) (*storage.User, error)
 }
 
 // maxBodyBytes bounds the request body read for signature verification.
@@ -124,6 +127,17 @@ func authenticate(r *http.Request, store DeviceStore, authSkew time.Duration, no
 	dev, err := store.GetDevice(r.Context(), userID, deviceID)
 	if err != nil {
 		if err == storage.ErrNotFound {
+			// The device row is gone. If its account is gone too, the account
+			// was deleted (§12.17) and every device of it is effectively
+			// revoked: report device_revoked so the client wipes (S6) rather
+			// than treating the call as a transient error.
+			_, uerr := store.GetUser(r.Context(), userID)
+			switch {
+			case uerr == storage.ErrNotFound:
+				return nil, api.Errorf(api.CodeDeviceRevoked, "device revoked")
+			case uerr != nil:
+				return nil, api.Errorf(api.CodeInternalError, "user lookup failed")
+			}
 			return nil, api.Errorf(api.CodeDeviceUnknown, "device unknown")
 		}
 		return nil, api.Errorf(api.CodeInternalError, "device lookup failed")
