@@ -25,6 +25,9 @@ profile.cov
 go.work
 go.work.sum
 
+# Local dev TLS certificates (make dev-cert)
+deploy/dev-certs/
+
 # env file
 .env
 

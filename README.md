@@ -110,6 +110,7 @@ The server itself reads only the process environment; it never opens `.env`. Loc
 
 ```bash
 make run          # run the server locally
+make dev-cert     # self-signed TLS cert for local client development
 make test         # run the test suite
 make migrate-up   # apply pending migrations
 make migrate-down # roll back the last migration
@@ -117,6 +118,30 @@ make lint         # run golangci-lint
 ```
 
 The suite includes PostgreSQL integration tests (`internal/storage/postgres`). They apply the real migrations to a scratch schema and run **only when `DATABASE_URL` is set** — against the Compose Postgres locally, and against a service container in CI. Without it they skip, so `make test` works with no database running.
+
+### Client development against a local server
+
+The Flutter client (`CLIENT_DESIGN.md` §15) runs on the Android emulator, which reaches the host machine as `10.0.2.2`:
+
+- **Cleartext (debug builds only).** Point the client at `http://10.0.2.2:8080`. `PROTOCOL.md` §1 requires HTTPS in production; a debug client build skips it only against a local server. The Compose setup already publishes the port on all interfaces (`SERVER_ADDR=0.0.0.0:8080`).
+- **The real TLS path.** `make dev-cert` generates a self-signed certificate with SANs `DNS:localhost, IP:127.0.0.1, IP:10.0.2.2` into `deploy/dev-certs/` (git-ignored; idempotent — delete the files to regenerate), then prints the run line:
+
+  ```bash
+  TLS_CERT_FILE=deploy/dev-certs/dev-cert.pem \
+  TLS_KEY_FILE=deploy/dev-certs/dev-key.pem make run
+  ```
+
+  The emulator uses the same certificate via `10.0.2.2`; a debug client build trusts `dev-cert.pem` as a user-added CA (wiring is client-side, TASK-005). From the host you can verify it with `curl --cacert deploy/dev-certs/dev-cert.pem https://localhost:8080/v1/accounts/pow-params`.
+
+#### Testing push locally
+
+`push.ValidateEndpoint` refuses `http://` and private/loopback endpoints by design (audit F-09), so the local wake path (`CLIENT_DESIGN.md` §16 item 12: distributor wake → backlog fetch) is untestable until the guard is relaxed. For development only:
+
+1. Run a local UnifiedPush distributor on the host, e.g. [ntfy](https://ntfy.sh): `docker run --rm -p 8088:80 binwiederhier/ntfy serve`.
+2. Start the server with `PUSH_ALLOW_INSECURE_DEV=true` (or set it in `.env`). The server logs `push endpoint validation relaxed — development only` at startup.
+3. Register the device push endpoint as the distributor topic URL reachable **from the server**, e.g. `http://127.0.0.1:8088/mytopic`, and send a message to watch the wake arrive.
+
+With the flag on, `http://` and loopback/RFC 1918 targets are accepted (for both endpoint registration and the wake POST); link-local addresses — including cloud metadata — stay blocked. A reachable deployment must never set it: it relaxes the SSRF guard for every registered endpoint.
 
 ## Project layout
 
@@ -166,6 +191,7 @@ The server is configured entirely through environment variables. See `.env.examp
 | `RECEIPT_FETCH_PER_HOUR` | per-address limit on `POST /v1/receipts/fetch` (§12.16) | `600` |
 | `USERNAME_HOLD_DAYS` | reservation period before a deleted account's username can be registered again (§12.17) | `30` |
 | `TRUSTED_PROXIES` | IPs/CIDRs of reverse proxies whose `X-Forwarded-For` may key the per-IP limiter (empty: header always ignored — audit F-23) | empty |
+| `PUSH_ALLOW_INSECURE_DEV` | dev-only: accept `http://` and loopback/private push endpoints (never on a reachable deployment — audit F-09; see "Testing push locally") | `false` |
 | `WS_PING_INTERVAL_S` / `WS_IDLE_TIMEOUT_S` | WebSocket keepalive / idle close | `30` / `90` |
 | `WS_ALLOWED_ORIGINS` | browser origins allowed on `/v1/ws` (native clients unaffected) | empty |
 
