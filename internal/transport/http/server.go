@@ -37,6 +37,10 @@ type Server struct {
 	bundleLimiter  *ratelimit.Limiter
 	receiptLimiter *ratelimit.Limiter
 	trustedProxies []*net.IPNet
+
+	// pushAllowInsecureDev relaxes push-endpoint validation for local
+	// development (PUSH_ALLOW_INSECURE_DEV, TASK-004 R2).
+	pushAllowInsecureDev bool
 }
 
 // Notifier delivers a message notification no earlier than `when`. A nil
@@ -46,24 +50,26 @@ type Notifier func(userID string, deviceID int, env api.Envelope, when time.Time
 // NewServer builds the handler bundle. trustedProxies lists the peers whose
 // X-Forwarded-For header may be honored for rate-limit keying (empty: never).
 // notify (may be nil) receives each message notification with its release
-// time; it defaults to immediate hub delivery.
-func NewServer(accounts *account.Service, devices *device.Service, messages *message.Service, limits config.Limits, hub *ws.Hub, notify Notifier, trustedProxies []*net.IPNet) *Server {
+// time; it defaults to immediate hub delivery. pushAllowInsecureDev relaxes
+// push-endpoint validation (see config.PushAllowInsecureDev).
+func NewServer(accounts *account.Service, devices *device.Service, messages *message.Service, limits config.Limits, hub *ws.Hub, notify Notifier, trustedProxies []*net.IPNet, pushAllowInsecureDev bool) *Server {
 	if notify == nil {
 		notify = func(userID string, deviceID int, env api.Envelope, _ time.Time) {
 			hub.NotifyMessage(userID, deviceID, env)
 		}
 	}
 	return &Server{
-		accounts:       accounts,
-		devices:        devices,
-		messages:       messages,
-		limits:         limits,
-		hub:            hub,
-		notify:         notify,
-		ipLimiter:      ratelimit.New(float64(limits.RequestsPerMinute)/60.0, limits.RequestsPerMinute, 10000),
-		bundleLimiter:  ratelimit.New(float64(limits.BundleFetchPerHour)/3600.0, limits.BundleFetchPerHour, 10000),
-		receiptLimiter: ratelimit.New(float64(limits.ReceiptFetchPerHour)/3600.0, limits.ReceiptFetchPerHour, 10000),
-		trustedProxies: trustedProxies,
+		accounts:             accounts,
+		devices:              devices,
+		messages:             messages,
+		limits:               limits,
+		hub:                  hub,
+		notify:               notify,
+		ipLimiter:            ratelimit.New(float64(limits.RequestsPerMinute)/60.0, limits.RequestsPerMinute, 10000),
+		bundleLimiter:        ratelimit.New(float64(limits.BundleFetchPerHour)/3600.0, limits.BundleFetchPerHour, 10000),
+		receiptLimiter:       ratelimit.New(float64(limits.ReceiptFetchPerHour)/3600.0, limits.ReceiptFetchPerHour, 10000),
+		trustedProxies:       trustedProxies,
+		pushAllowInsecureDev: pushAllowInsecureDev,
 	}
 }
 
@@ -365,7 +371,7 @@ func (s *Server) updatePushEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	var endpoint *string
 	if req.Endpoint != "" {
-		if err := push.ValidateEndpoint(req.Endpoint); err != nil {
+		if err := push.ValidateEndpoint(req.Endpoint, s.pushAllowInsecureDev); err != nil {
 			api.WriteError(w, api.Errorf(api.CodeInvalidPayload, "invalid push endpoint: %s", err))
 			return
 		}

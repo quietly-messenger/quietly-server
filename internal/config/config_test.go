@@ -32,6 +32,7 @@ var knownEnvVars = []string{
 	"WS_IDLE_TIMEOUT_S",
 	"WS_ALLOWED_ORIGINS",
 	"TRUSTED_PROXIES",
+	"PUSH_ALLOW_INSECURE_DEV",
 }
 
 // setValidEnv puts a complete, valid configuration in the environment. Tests
@@ -356,6 +357,7 @@ func TestErrorsNameTheOffendingVariable(t *testing.T) {
 		{name: "log level unset", envVar: "LOG_LEVEL", value: "", wantVar: "LOG_LEVEL"},
 		{name: "log level unknown", envVar: "LOG_LEVEL", value: "trace", wantVar: "LOG_LEVEL"},
 		{name: "trusted proxies malformed", envVar: "TRUSTED_PROXIES", value: "10.0.0.0/8,not-an-ip", wantVar: "TRUSTED_PROXIES"},
+		{name: "push dev flag not a boolean", envVar: "PUSH_ALLOW_INSECURE_DEV", value: "banana", wantVar: "PUSH_ALLOW_INSECURE_DEV"},
 	}
 
 	for _, tt := range tests {
@@ -407,6 +409,47 @@ func slicesContains(haystack []string, needle string) bool {
 		}
 	}
 	return false
+}
+
+// TestPushAllowInsecureDev covers PUSH_ALLOW_INSECURE_DEV parsing (TASK-004
+// R2): default off, booleans accepted, anything else is a loud config error —
+// a typo must not silently decide whether the SSRF guard is relaxed.
+func TestPushAllowInsecureDev(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    bool
+		wantErr bool
+	}{
+		{name: "unset default off", value: "", want: false},
+		{name: "explicit false", value: "false", want: false},
+		{name: "true", value: "true", want: true},
+		{name: "Go bool 1", value: "1", want: true},
+		{name: "uppercase", value: "TRUE", want: true},
+		{name: "garbage", value: "banana", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			restoreLogLevel(t)
+			setValidEnv(t)
+			t.Setenv("PUSH_ALLOW_INSECURE_DEV", tt.value)
+
+			cfg, err := Load()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Load() = no error for PUSH_ALLOW_INSECURE_DEV=%q, want error", tt.value)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() error for PUSH_ALLOW_INSECURE_DEV=%q: %v", tt.value, err)
+			}
+			if cfg.PushAllowInsecureDev != tt.want {
+				t.Errorf("PushAllowInsecureDev = %v, want %v", cfg.PushAllowInsecureDev, tt.want)
+			}
+		})
+	}
 }
 
 func TestLimitsDefaultsAndOverride(t *testing.T) {

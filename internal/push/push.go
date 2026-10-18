@@ -24,7 +24,13 @@ const maxEndpointLen = 2048
 
 // ValidateEndpoint rejects endpoints that would turn the server into an SSRF
 // probe (audit F-09): only https URLs to public hosts are accepted.
-func ValidateEndpoint(raw string) error {
+//
+// allowInsecureDev (PUSH_ALLOW_INSECURE_DEV=true) relaxes this for local
+// development: http URLs and loopback/private hosts are accepted so a local
+// UnifiedPush distributor can be exercised end to end. The length bound, URL
+// shape, userinfo/fragment ban, and the link-local/metadata address ban still
+// apply.
+func ValidateEndpoint(raw string, allowInsecureDev bool) error {
 	if len(raw) > maxEndpointLen {
 		return errors.New("push endpoint too long")
 	}
@@ -32,20 +38,38 @@ func ValidateEndpoint(raw string) error {
 	if err != nil {
 		return errors.New("invalid push endpoint")
 	}
-	if u.Scheme != "https" {
+	if u.Scheme != "https" && !(allowInsecureDev && u.Scheme == "http") {
 		return errors.New("push endpoint must use https")
 	}
 	if u.Host == "" || u.User != nil || u.Fragment != "" {
 		return errors.New("invalid push endpoint")
 	}
 	host := strings.ToLower(u.Hostname())
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return errors.New("push endpoint host not allowed")
+	if host == "" {
+		return errors.New("invalid push endpoint")
 	}
-	if ip := net.ParseIP(host); ip != nil && !isPublicIP(ip) {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		if !allowInsecureDev {
+			return errors.New("push endpoint host not allowed")
+		}
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil && !isAllowedPushIP(ip, allowInsecureDev) {
 		return errors.New("push endpoint host not allowed")
 	}
 	return nil
+}
+
+// isAllowedPushIP reports whether ip may be used as a push target. Public
+// addresses always may; with allowInsecureDev, loopback and RFC 1918 private
+// addresses too. Link-local addresses — including the cloud metadata range
+// 169.254.0.0/16 — stay blocked even then: "development only" must not become
+// a metadata-exfiltration hole on a developer's cloud box.
+func isAllowedPushIP(ip net.IP, allowInsecureDev bool) bool {
+	if isPublicIP(ip) {
+		return true
+	}
+	return allowInsecureDev && (ip.IsLoopback() || ip.IsPrivate())
 }
 
 // isPublicIP reports whether ip is a global unicast address. It rejects
@@ -74,8 +98,9 @@ func isPublicIP(ip net.IP) bool {
 // NewClient returns an HTTP client for push delivery. The dialer refuses every
 // non-public resolved address (covering DNS rebinding), and redirects are not
 // followed, so an allowed endpoint cannot bounce the server at an internal
-// target (audit F-09).
-func NewClient(timeout time.Duration) *http.Client {
+// target (audit F-09). allowInsecureDev mirrors ValidateEndpoint's dev mode:
+// loopback/private destinations become dialable there (and only there).
+func NewClient(timeout time.Duration, allowInsecureDev bool) *http.Client {
 	dialer := &net.Dialer{
 		Timeout: timeout,
 		Control: func(_, address string, _ syscall.RawConn) error {
@@ -84,7 +109,7 @@ func NewClient(timeout time.Duration) *http.Client {
 				return errors.New("invalid dial address")
 			}
 			ip := net.ParseIP(host)
-			if ip == nil || !isPublicIP(ip) {
+			if ip == nil || !isAllowedPushIP(ip, allowInsecureDev) {
 				return errors.New("push endpoint resolves to a non-public address")
 			}
 			return nil
@@ -143,26 +168,29 @@ type wake struct {
 
 // Dispatcher sends wakeups and retires endpoints that keep failing.
 type Dispatcher struct {
-	store       DispatcherStore
-	client      *http.Client
-	timeout     time.Duration
-	maxFailures int
-	queue       chan wake
+	store            DispatcherStore
+	client           *http.Client
+	timeout          time.Duration
+	maxFailures      int
+	allowInsecureDev bool
+	queue            chan wake
 
 	mu       sync.Mutex
 	failures map[string]int
 }
 
 // NewDispatcher builds a dispatcher using the SSRF-hardened client and starts
-// its worker pool.
-func NewDispatcher(store DispatcherStore) *Dispatcher {
+// its worker pool. allowInsecureDev relaxes endpoint validation and dialing
+// for local development (PUSH_ALLOW_INSECURE_DEV) — never for a deployment.
+func NewDispatcher(store DispatcherStore, allowInsecureDev bool) *Dispatcher {
 	d := &Dispatcher{
-		store:       store,
-		client:      NewClient(10 * time.Second),
-		timeout:     10 * time.Second,
-		maxFailures: 5,
-		queue:       make(chan wake, WakeQueue),
-		failures:    make(map[string]int),
+		store:            store,
+		client:           NewClient(10*time.Second, allowInsecureDev),
+		timeout:          10 * time.Second,
+		maxFailures:      5,
+		allowInsecureDev: allowInsecureDev,
+		queue:            make(chan wake, WakeQueue),
+		failures:         make(map[string]int),
 	}
 	for i := 0; i < WakeWorkers; i++ {
 		go d.worker()
@@ -199,7 +227,7 @@ func (d *Dispatcher) Wake(userID string, deviceID int) {
 	if err != nil || dev.PushEndpoint == nil || dev.RevokedAt != nil {
 		return
 	}
-	if err := ValidateEndpoint(*dev.PushEndpoint); err != nil {
+	if err := ValidateEndpoint(*dev.PushEndpoint, d.allowInsecureDev); err != nil {
 		slog.Warn("push endpoint rejected; clearing", "error", err)
 		d.clear(ctx, userID, deviceID)
 		return

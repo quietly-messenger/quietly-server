@@ -32,6 +32,9 @@ func main() {
 		slog.Error("config", "error", err)
 		os.Exit(1)
 	}
+	if cfg.PushAllowInsecureDev {
+		slog.Warn("push endpoint validation relaxed — development only", "env", "PUSH_ALLOW_INSECURE_DEV")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -63,7 +66,7 @@ func main() {
 	hub.SetAck(func(userID string, deviceID int, id string) error {
 		return messageSvc.Ack(context.Background(), userID, deviceID, id)
 	})
-	dispatcher := push.NewDispatcher(store)
+	dispatcher := push.NewDispatcher(store, cfg.PushAllowInsecureDev)
 	hub.SetWake(dispatcher.Enqueue)
 
 	// Message notifications are released at each message's not_before (§15
@@ -75,7 +78,7 @@ func main() {
 		slog.Error("recover pending notifications", "error", err)
 	}
 
-	srv := transporthttp.NewServer(accountSvc, deviceSvc, messageSvc, limits, hub, scheduler.Schedule, cfg.TrustedProxies)
+	srv := transporthttp.NewServer(accountSvc, deviceSvc, messageSvc, limits, hub, scheduler.Schedule, cfg.TrustedProxies, cfg.PushAllowInsecureDev)
 	nonces := auth.NewNonceCache(time.Duration(limits.AuthSkewMs*2) * time.Millisecond)
 	handler := srv.Router(store, time.Duration(limits.AuthSkewMs)*time.Millisecond, nonces)
 

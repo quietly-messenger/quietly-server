@@ -29,6 +29,13 @@ type Config struct {
 	// is reachable directly (audit F-23).
 	TrustedProxies []*net.IPNet
 
+	// PushAllowInsecureDev relaxes push-endpoint validation and dialing for
+	// local development (PUSH_ALLOW_INSECURE_DEV): http URLs and
+	// loopback/private hosts become usable so a local UnifiedPush distributor
+	// can be tested end to end. Never enable on a reachable deployment
+	// (audit F-09).
+	PushAllowInsecureDev bool
+
 	// Limits holds the PROTOCOL.md §15 parameters. They are optional and
 	// defaulted; only SERVER_ADDR and DATABASE_URL are required.
 	Limits Limits
@@ -176,6 +183,15 @@ func Load() (*Config, error) {
 		slog.SetLogLoggerLevel(cfg.LogLevel)
 	} else {
 		return nil, errors.New("LOG_LEVEL not set")
+	}
+
+	/// Push endpoint validation (development only)
+	if v := os.Getenv("PUSH_ALLOW_INSECURE_DEV"); v != "" {
+		allow, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, errors.New("PUSH_ALLOW_INSECURE_DEV must be a boolean (true/false)")
+		}
+		cfg.PushAllowInsecureDev = allow
 	}
 
 	cfg.Limits = LoadLimits()
