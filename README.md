@@ -163,6 +163,8 @@ The server is configured entirely through environment variables. See `.env.examp
 | `BUNDLE_FETCH_PER_HOUR` | per-address limit on each unauthenticated first-contact fetch — prekey bundle, username lookup, delivery token (§12.6–12.8) | `60` |
 | `DELIVERY_JITTER_MS` | max server-side hold before a message is delivered (0 disables; partial timing mitigation — §17) | `0` |
 | `REQUESTS_PER_MINUTE` | per-IP request limit for the HTTP surface | `120` |
+| `RECEIPT_FETCH_PER_HOUR` | per-address limit on `POST /v1/receipts/fetch` (§12.16) | `600` |
+| `USERNAME_HOLD_DAYS` | reservation period before a deleted account's username can be registered again (§12.17) | `30` |
 | `TRUSTED_PROXIES` | IPs/CIDRs of reverse proxies whose `X-Forwarded-For` may key the per-IP limiter (empty: header always ignored — audit F-23) | empty |
 | `WS_PING_INTERVAL_S` / `WS_IDLE_TIMEOUT_S` | WebSocket keepalive / idle close | `30` / `90` |
 | `WS_ALLOWED_ORIGINS` | browser origins allowed on `/v1/ws` (native clients unaffected) | empty |
@@ -179,7 +181,7 @@ The trust service additionally uses `TRUST_ADMIN_TOKEN` (required — admin bear
 
 **The normative specification is [`api/v1/PROTOCOL.md`](./api/v1/PROTOCOL.md).** It defines every byte on the wire — key formats, binary layouts, KDF inputs, error codes, and limits. Where this README and that document disagree, the specification is right.
 
-Most requests are authenticated by having each device sign them with its Ed25519 identity key — there is no password and no session token. Two groups are unauthenticated by design: message submission (a signature would identify the sender and defeat sealed sender; it is gated by a per-device delivery token instead) and the first-contact endpoints — username lookup, prekey-bundle fetch, and delivery-token fetch (§12.6–12.8, TASK-001 C; requiring a signature would tie the initiator's identity to the fetch and defeat first-contact unlinkability, §7.2.1).
+Most requests are authenticated by having each device sign them with its Ed25519 identity key — there is no password and no session token. Three groups are unauthenticated by design: message submission (a signature would identify the sender and defeat sealed sender; it is gated by a per-device delivery token instead), the first-contact endpoints — username lookup, prekey-bundle fetch, and delivery-token fetch (§12.6–12.8, TASK-001 C; requiring a signature would tie the initiator's identity to the fetch and defeat first-contact unlinkability, §7.2.1) — and receipt fetch, where the submit-time receipt tokens are the capability (§12.16, TASK-003 B).
 
 Endpoints at MVP stage:
 
@@ -200,9 +202,13 @@ Endpoints at MVP stage:
 | `POST /v1/messages` | **none** — delivery token |
 | `GET /v1/messages` | device |
 | `POST /v1/messages/{id}/ack` | device |
+| `POST /v1/receipts/fetch` | **none** — receipt tokens (§12.16) |
+| `DELETE /v1/accounts` | device (§12.17) |
 | `GET /v1/ws` | device |
 
 JSON over HTTPS. Protobuf is a later optimization, once the schema stops moving.
+
+Every change since the protocol's first draft is additive to `quietly/1` (new optional fields, new endpoints), so upgrading one side early is safe — but a client only calls `POST /v1/receipts/fetch` or `DELETE /v1/accounts` once the server is known to be new. Deploy order is therefore **server first, client second**.
 
 ## Security
 
