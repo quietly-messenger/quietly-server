@@ -194,6 +194,9 @@ The server is configured entirely through environment variables. See `.env.examp
 |---|---|---|
 | `SERVER_ADDR` | listen address | `:8080` |
 | `SERVER_HOSTS` | names clients use for this server, comma-separated; part of every v2 request signature | — |
+| `ATTACHMENT_DIR` | directory for encrypted attachments; one server process per directory | — |
+| `ATTACHMENT_TOTAL_MB` | room for all attachments together; above it uploads get `storage_full` | `20480` |
+| `ATTACHMENT_TTL_DAYS` | how long an attachment is kept; longer than `MESSAGE_TTL_DAYS` | `45` |
 | `V1_TEST_ROUTES` | serve protocol v1 for local tests; loopback only | `false` |
 | `DATABASE_URL` | Postgres connection string | — |
 | `MESSAGE_TTL_DAYS` | offline message expiry | `30` |

@@ -52,6 +52,7 @@ const (
 	CodeListConflict       Code = "list_conflict"
 	CodeDeviceNotReady     Code = "device_not_ready"
 	CodeSuiteUnsupported   Code = "suite_unsupported"
+	CodeStorageFull        Code = "storage_full"
 
 	// CodeConflict is a write that carries a version, or may happen only once,
 	// and lost against what is stored: a token version, a manifest id. The
@@ -76,6 +77,8 @@ func (c Code) Status() int {
 		return http.StatusRequestEntityTooLarge
 	case CodeSignatureMissing, CodeSignatureInvalid, CodeTimestampOutOfWindow, CodeNonceReplayed:
 		return http.StatusUnauthorized
+	case CodeStorageFull:
+		return http.StatusInsufficientStorage
 	case CodeInternalError:
 		return http.StatusInternalServerError
 	default:

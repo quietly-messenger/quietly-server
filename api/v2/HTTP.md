@@ -26,8 +26,8 @@ Error codes that `PROTOCOL.md` does not name:
 
 | Code | HTTP | When |
 |---|---|---|
-| `conflict` | 409 | a token version or manifest id that does not follow the stored one; an account with this key exists or existed |
-| `not_found` | 404 | no such path |
+| `conflict` | 409 | a token version or manifest id that does not follow the stored one; an account with this key exists or existed; an attachment part after completion, or completion while parts are missing |
+| `not_found` | 404 | no such path; an attachment that is unknown, expired, unfinished (for a download) or called with a wrong write key |
 
 ## Shared parts
 
@@ -45,7 +45,8 @@ signed manifest  "manifest": b64, "manifest_sig": b64(3373), "one_time_prekeys":
 ```json
 { "v": "quietly/2", "suites": [513], "registration": "open",
   "pow": { "challenge": "b64(56)", "bits": 20, "window_ms": 300000 },
-  "limits": { "max_devices_per_account": 5, "token_overlap_days": 7, "message_ttl_days": 30, "intro_pow_bits": 18 },
+  "limits": { "max_devices_per_account": 5, "token_overlap_days": 7, "message_ttl_days": 30, "intro_pow_bits": 18,
+              "att_max_bytes": 104857600, "att_part_bytes": 524288, "att_ttl_days": 45 },
   "server_time": 1798800000000 }
 ```
 
@@ -178,3 +179,50 @@ Signed like any `GET`. JSON text frames:
 | client | `{ "type": "ack", "ids": [ … ], "gap": 3 }`, `{ "type": "ping" }` |
 
 Nothing is pushed on connecting: connect first, then fetch the queue. The server pings every 30 seconds and closes a connection that is silent for 90. A device has one connection; a new one replaces the old. A connection that cannot keep up is closed.
+
+## Attachments
+
+None of these calls is signed. The object is named by the header `X-Quietly-Object: <b64(32)>`, and the uploader proves itself with `X-Quietly-Write-Key: <b64(32)>`.
+
+### `POST /v2/attachments`
+
+Header `X-Quietly-Delivery-Token` with the recipient's **contact** token.
+
+```json
+{ "v": "quietly/2", "recipient": "<user_id>", "size": 49168, "write_hash": "b64(32)" }
+```
+
+`size` is the length of the encrypted object, `write_hash` the SHA-256 of the write key. `201`:
+
+```json
+{ "v": "quietly/2", "id": "b64(32)", "parts": 1, "part_bytes": 524288, "expires_at": 1802688000000 }
+```
+
+| Error | Meaning |
+|---|---|
+| `delivery_rejected` | the recipient does not exist or the token is not its contact token |
+| `payload_too_large`, `invalid_payload` | more than `att_max_bytes`; not a length that padding produces |
+| `rate_limited` | a quota of the recipient or of this address is used up |
+| `storage_full` (507) | the server has no room; try another day |
+
+If the answer is lost, start again with a new object; the lost one disappears after a day.
+
+### `PUT /v2/attachments/parts/{n}`
+
+The body is the raw part. Parts are numbered from 0. Every part has `part_bytes` bytes except the last, which has the rest. `204`. Repeat a part as often as necessary, also several parts at a time; after completion the answer is `conflict`. Each try counts against the quotas by its full length. A part has to arrive within two minutes.
+
+### `GET /v2/attachments/parts`
+
+`{ "v", "size", "parts": 4, "have": [0, 2], "complete": false }`
+
+### `POST /v2/attachments/complete`
+
+No body. `204`, also when repeated; `conflict` if parts are missing.
+
+### `GET /v2/attachments`
+
+Only `X-Quietly-Object`. The whole object, or with `Range` a piece of it (`206`).
+
+### `DELETE /v2/attachments`
+
+`204`, also if the object is already gone.

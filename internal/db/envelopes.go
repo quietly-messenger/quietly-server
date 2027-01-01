@@ -19,15 +19,17 @@ type Recipient struct {
 	ContactHashes [][]byte
 }
 
-// Recipient returns the tokens for a device of the current list.
+// Recipient returns the tokens for a device of the current list, or for the
+// account as a whole if deviceID is 0.
 func (s *Store) Recipient(ctx context.Context, userID string, deviceID uint16, now time.Time) (*Recipient, error) {
 	var r Recipient
 	var current []byte
 	err := s.pool.QueryRow(ctx, `
 		SELECT a.intro_token, a.contact_hash,
 		       ARRAY(SELECT hash FROM old_contact_tokens o WHERE o.user_id = a.user_id AND o.valid_until > $3)
-		FROM accounts a JOIN account_devices d ON d.user_id = a.user_id
-		WHERE a.user_id = $1 AND d.device_id = $2`, userID, deviceID, now).Scan(&r.IntroToken, &current, &r.ContactHashes)
+		FROM accounts a
+		WHERE a.user_id = $1 AND ($2 = 0 OR EXISTS (
+			SELECT 1 FROM account_devices d WHERE d.user_id = a.user_id AND d.device_id = $2))`, userID, deviceID, now).Scan(&r.IntroToken, &current, &r.ContactHashes)
 	if err != nil {
 		return nil, notFound(err)
 	}

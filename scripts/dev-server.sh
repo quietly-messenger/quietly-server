@@ -58,6 +58,7 @@ go build -o "$tmp/quietly-server" ./cmd/server
 # Android emulator sees it; with "adb reverse" a phone uses localhost.
 export SERVER_HOSTS="${SERVER_HOSTS:-localhost:$port,127.0.0.1:$port,10.0.2.2:$port}"
 export SERVER_ADDR="127.0.0.1:$port"
+export ATTACHMENT_DIR="${ATTACHMENT_DIR:-$tmp/attachments}"
 export POW_DIFFICULTY="${POW_DIFFICULTY:-8}"
 export INTRO_POW_BITS="${INTRO_POW_BITS:-8}"
 export INTRO_PER_HOUR="${INTRO_PER_HOUR:-100000}"

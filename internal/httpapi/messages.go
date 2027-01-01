@@ -23,15 +23,8 @@ func readJSON(w http.ResponseWriter, r *http.Request, dst wire.Versioned) error 
 	return decode(b, dst)
 }
 
-// deliveryToken returns the token of an unsigned request, or nil if it is
-// missing or malformed. The service then refuses it like any other wrong one.
-func deliveryToken(r *http.Request) []byte {
-	b, err := wire.DecodeBytes(r.Header.Get("X-Quietly-Delivery-Token"))
-	if err != nil {
-		return nil
-	}
-	return b
-}
+// deliveryToken returns the token of an unsigned request.
+func deliveryToken(r *http.Request) []byte { return header(r, "X-Quietly-Delivery-Token") }
 
 func (a *API) submitMessage(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("X-Quietly-Version") != wire.Version {

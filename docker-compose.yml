@@ -61,11 +61,18 @@ services:
       INTRO_QUEUE_MAX: ${INTRO_QUEUE_MAX:-200}
       CONTACT_PER_MINUTE: ${CONTACT_PER_MINUTE:-300}
       CONTACT_QUEUE_MAX: ${CONTACT_QUEUE_MAX:-5000}
+      ATTACHMENT_DIR: /var/lib/quietly/attachments
+      ATTACHMENT_TTL_DAYS: ${ATTACHMENT_TTL_DAYS:-45}
+      ATTACHMENT_TOTAL_MB: ${ATTACHMENT_TOTAL_MB:-20480}
+      ATTACHMENT_RECIPIENT_DAILY_MB: ${ATTACHMENT_RECIPIENT_DAILY_MB:-2048}
+      ATTACHMENT_RECIPIENT_STORED_MB: ${ATTACHMENT_RECIPIENT_STORED_MB:-5120}
+      ATTACHMENT_ADDRESS_DAILY_MB: ${ATTACHMENT_ADDRESS_DAILY_MB:-2048}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       TLS_CERT_FILE: ${TLS_CERT_FILE:-}
       TLS_KEY_FILE: ${TLS_KEY_FILE:-}
     volumes:
       - ${TLS_DIR:-./tls}:/etc/quietly/tls:ro
+      - attachments:/var/lib/quietly/attachments
     ports:
       - "${SERVER_PORT:-8080}:8080"
 
@@ -117,5 +124,7 @@ services:
 volumes:
   postgres_data:
     name: quietly_postgres_data
+  attachments:
+    name: quietly_attachments
   trust_state:
     name: quietly_trust_state
