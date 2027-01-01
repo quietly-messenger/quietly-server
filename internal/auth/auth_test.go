@@ -3,8 +3,12 @@ package auth_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -180,5 +184,47 @@ func TestNonceCacheIsBounded(t *testing.T) {
 	}
 	if c.CheckAndAdd(recent, now) {
 		t.Fatal("recent nonce replayed")
+	}
+}
+
+// TestNonceCacheCannotBeFlushedByUnauthenticatedTraffic is the regression test
+// for audit M1: junk requests that fail authentication must not occupy the
+// replay cache, so they cannot rotate a genuine nonce out and re-open replay.
+func TestNonceCacheCannotBeFlushedByUnauthenticatedTraffic(t *testing.T) {
+	h, _, f, _ := newHandler(t)
+	req := testutil.SignedRequest(t, f, testutil.RequestOpts{Method: "GET", Path: "/v1/devices"})
+	hdr := req.Header.Clone()
+	if w := testutil.Do(h, req); w.Code != http.StatusOK {
+		t.Fatalf("first request status=%d", w.Code)
+	}
+	ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	for i := 0; i < 2*(1<<16)+1; i++ {
+		r := httptest.NewRequestWithContext(context.Background(), "GET", "/v1/devices", http.NoBody)
+		r.Header.Set("X-Quietly-Version", "quietly/1")
+		r.Header.Set("X-Quietly-Device", f.UserID+".1")
+		r.Header.Set("X-Quietly-Timestamp", ts)
+		r.Header.Set("X-Quietly-Nonce", fmt.Sprintf("%022d", i))
+		r.Header.Set("X-Quietly-Signature", "AAAA") // never verifies
+		testutil.Do(h, r)
+	}
+	replay := httptest.NewRequestWithContext(context.Background(), "GET", "/v1/devices", http.NoBody)
+	replay.Header = hdr
+	w := testutil.Do(h, replay)
+	if code := testutil.ErrorCode(t, w); code != api.CodeNonceReplayed {
+		t.Fatalf("replay after flood: status=%d code=%s, want nonce_replayed", w.Code, code)
+	}
+}
+
+func TestMalformedNonceRejected(t *testing.T) {
+	h, _, f, _ := newHandler(t)
+	for _, n := range []string{"short", strings.Repeat("A", 4096), "!!!!!!!!!!!!!!!!!!!!!!"} {
+		req := testutil.SignedRequest(t, f, testutil.RequestOpts{
+			Method: "GET", Path: "/v1/devices",
+			Mutate: func(r *http.Request) { r.Header.Set("X-Quietly-Nonce", n) },
+		})
+		w := testutil.Do(h, req)
+		if code := testutil.ErrorCode(t, w); code != api.CodeSignatureMissing {
+			t.Fatalf("nonce %.10q: code=%s", n, code)
+		}
 	}
 }

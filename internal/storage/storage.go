@@ -102,7 +102,11 @@ type Store interface {
 	PruneUsernameHolds(ctx context.Context, before time.Time) (int, error)
 
 	// Devices
-	CreateDevice(ctx context.Context, d *Device, prekeys []OneTimePreKey) (*Device, error)
+	// CreateDevice creates a device for an existing user. When maxActive > 0
+	// the active-device limit is checked inside the same transaction/lock as
+	// the insert, returning ErrLimitExceeded when the account already has maxActive
+	// active devices; a separate count-then-insert raced (audit L5).
+	CreateDevice(ctx context.Context, d *Device, prekeys []OneTimePreKey, maxActive int) (*Device, error)
 	GetDevice(ctx context.Context, userID string, deviceID int) (*Device, error)
 	ListDevices(ctx context.Context, userID string) ([]Device, error)
 	CountActiveDevices(ctx context.Context, userID string) (int, error)
@@ -133,6 +137,9 @@ type Store interface {
 
 	// Messages
 	EnqueueMessage(ctx context.Context, m *Message) error
+	// CountQueuedMessages returns the number of undelivered messages queued
+	// for a device, for the per-device queue cap (audit M5).
+	CountQueuedMessages(ctx context.Context, userID string, deviceID int) (int, error)
 	ListMessages(ctx context.Context, userID string, deviceID int, now time.Time, limit int) ([]Message, error)
 	// AckMessage deletes a delivered message, idempotently. When the message
 	// carried a receipt token, the deletion and the receipt insert happen in

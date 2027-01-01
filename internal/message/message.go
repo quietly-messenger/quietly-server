@@ -7,23 +7,31 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"math/rand/v2"
+	"strconv"
 	"time"
 
 	"github.com/quietly-messenger/quietly-server/internal/api"
 	"github.com/quietly-messenger/quietly-server/internal/config"
+	"github.com/quietly-messenger/quietly-server/internal/ratelimit"
 	"github.com/quietly-messenger/quietly-server/internal/storage"
 )
 
 // Service handles message operations.
 type Service struct {
-	store  storage.Store
-	limits config.Limits
-	jitter func(n int) int // returns an int in [0,n); nil means uniform
+	store      storage.Store
+	limits     config.Limits
+	jitter     func(n int) int    // returns an int in [0,n); nil means uniform
+	recipients *ratelimit.Limiter // per-recipient-device meter (audit M5); nil disables
 }
 
 // New builds a message service.
 func New(store storage.Store, limits config.Limits) *Service {
-	return &Service{store: store, limits: limits, jitter: func(n int) int { return rand.IntN(n) }}
+	return &Service{
+		store:      store,
+		limits:     limits,
+		jitter:     rand.IntN, //nolint:gosec // delivery jitter is not a secret
+		recipients: NewRecipientLimiter(limits),
+	}
 }
 
 // NotBefore computes a message's release time: the enqueue time plus a uniform
@@ -64,15 +72,66 @@ func ValidateSealed(limits config.Limits, sealed []byte) error {
 	return nil
 }
 
+// RecipientStore is the storage subset needed to admit a message for a
+// recipient device.
+type RecipientStore interface {
+	GetDevice(ctx context.Context, userID string, deviceID int) (*storage.Device, error)
+	CountQueuedMessages(ctx context.Context, userID string, deviceID int) (int, error)
+}
+
+// AdmitRecipient applies the recipient-side rules shared by C2S submission and
+// the federation gateway (§12.13): a well-formed user id, an existing,
+// unrevoked device, a matching delivery token and room in that device's queue.
+//
+// All recipient-state failures collapse to a single delivery_rejected error to
+// avoid an oracle. The per-recipient rate limit (limiter, may be nil) and the
+// queue cap are applied only after the token has been verified, and report
+// rate_limited: they are properties of the request volume, and only a caller
+// that already holds the recipient's token can observe them (audit M5).
+func AdmitRecipient(ctx context.Context, store RecipientStore, limits config.Limits, limiter *ratelimit.Limiter, rcpt api.Recipient, token []byte) error {
+	if !validUUID(rcpt.UserID) {
+		return api.Errorf(api.CodeDeliveryRejected, "delivery rejected")
+	}
+	d, err := store.GetDevice(ctx, rcpt.UserID, rcpt.DeviceID)
+	if err != nil || d.RevokedAt != nil {
+		return api.Errorf(api.CodeDeliveryRejected, "delivery rejected")
+	}
+	if subtle.ConstantTimeCompare(tokenHash(token), d.DeliveryTokenHash) != 1 {
+		return api.Errorf(api.CodeDeliveryRejected, "delivery rejected")
+	}
+	// §6.1 requires per-recipient metering: the delivery token is handed to
+	// any caller by §12.8, so it cannot be the only thing standing between an
+	// anonymous sender and a victim's queue.
+	if limiter != nil && !limiter.Allow(rcpt.UserID+"."+strconv.Itoa(rcpt.DeviceID)) {
+		return api.Errorf(api.CodeRateLimited, "recipient rate limit reached")
+	}
+	if limits.MaxQueuedPerDevice > 0 {
+		n, err := store.CountQueuedMessages(ctx, rcpt.UserID, rcpt.DeviceID)
+		if err != nil {
+			return api.Errorf(api.CodeInternalError, "queue check failed")
+		}
+		if n >= limits.MaxQueuedPerDevice {
+			return api.Errorf(api.CodeRateLimited, "recipient queue is full")
+		}
+	}
+	return nil
+}
+
+// NewRecipientLimiter builds the per-recipient-device limiter from §15
+// limits, or returns nil when the limit is disabled.
+func NewRecipientLimiter(limits config.Limits) *ratelimit.Limiter {
+	if limits.RecipientMessagesPerMinute <= 0 {
+		return nil
+	}
+	return ratelimit.New(float64(limits.RecipientMessagesPerMinute)/60.0, limits.RecipientMessagesPerMinute, 100000)
+}
+
 // Submit stores an encrypted envelope for a recipient, gated by the recipient's
 // delivery token (§12.13). All recipient-state failures collapse to a single
 // delivery_rejected error to avoid an oracle. It returns the stored message.
 func (s *Service) Submit(ctx context.Context, req api.MessageSubmit, token []byte, now time.Time) (*storage.Message, error) {
 	if err := ValidateSealed(s.limits, req.Sealed); err != nil {
 		return nil, err
-	}
-	if !validUUID(req.Recipient.UserID) {
-		return nil, api.Errorf(api.CodeDeliveryRejected, "delivery rejected")
 	}
 	// The optional receipt token is a per-copy capability (§12.16). An empty
 	// value is treated as absent; anything else must be exactly the
@@ -85,12 +144,8 @@ func (s *Service) Submit(ctx context.Context, req api.MessageSubmit, token []byt
 		receiptHash = tokenHash(req.ReceiptToken)
 	}
 
-	d, err := s.store.GetDevice(ctx, req.Recipient.UserID, req.Recipient.DeviceID)
-	if err != nil || d.RevokedAt != nil {
-		return nil, api.Errorf(api.CodeDeliveryRejected, "delivery rejected")
-	}
-	if subtle.ConstantTimeCompare(tokenHash(token), d.DeliveryTokenHash) != 1 {
-		return nil, api.Errorf(api.CodeDeliveryRejected, "delivery rejected")
+	if err := AdmitRecipient(ctx, s.store, s.limits, s.recipients, req.Recipient, token); err != nil {
+		return nil, err
 	}
 
 	m := &storage.Message{

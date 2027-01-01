@@ -53,8 +53,8 @@ func TestValidateEndpoint(t *testing.T) {
 		// https to public hosts: always accepted, flag or not.
 		{name: "https public host default", endpoint: "https://push.example/topic"},
 		{name: "https public host dev", endpoint: "https://push.example/topic", allowDev: true},
-		{name: "https public ip default", endpoint: "https://198.51.100.7/topic"},
-		{name: "https public ip dev", endpoint: "https://198.51.100.7/topic", allowDev: true},
+		{name: "https public ip default", endpoint: "https://93.184.216.34/topic"},
+		{name: "https public ip dev", endpoint: "https://93.184.216.34/topic", allowDev: true},
 
 		// http and private/loopback targets: only with the dev flag.
 		{name: "http public host default", endpoint: "http://push.example/topic", wantErr: true},
@@ -166,5 +166,28 @@ func TestQueuedWakeIsProcessed(t *testing.T) {
 			t.Fatal("queued wake was never processed (worker pool is not draining)")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestValidateEndpointRejectsEmbeddedAndReservedRanges is the regression test
+// for audit L2.
+func TestValidateEndpointRejectsEmbeddedAndReservedRanges(t *testing.T) {
+	for _, host := range []string{
+		"[64:ff9b::a9fe:a9fe]", // NAT64 -> 169.254.169.254
+		"[64:ff9b::7f00:1]",    // NAT64 -> 127.0.0.1
+		"[2002:a9fe:a9fe::1]",  // 6to4 embedding 169.254.169.254
+		"[2001::1]",            // Teredo
+		"[fec0::1]",            // site-local
+		"0.1.2.3",
+		"198.18.0.1",
+		"240.0.0.1",
+		"255.255.255.255",
+	} {
+		if err := ValidateEndpoint("https://"+host+"/push", false); err == nil {
+			t.Errorf("endpoint host %s accepted", host)
+		}
+	}
+	if err := ValidateEndpoint("https://[2606:4700::1111]/push", false); err != nil {
+		t.Errorf("public IPv6 endpoint rejected: %v", err)
 	}
 }

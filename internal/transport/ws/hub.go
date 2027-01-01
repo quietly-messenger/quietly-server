@@ -222,6 +222,37 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request, userID string, dev
 	}
 }
 
+// Disconnect closes a device's live socket, if any. Revocation calls it so a
+// revoked device does not keep an authenticated socket open (audit L3): the
+// socket was authenticated once at upgrade and never re-checked.
+func (h *Hub) Disconnect(userID string, deviceID int) {
+	k := key{userID: userID, deviceID: deviceID}
+	h.mu.Lock()
+	c := h.conns[k]
+	delete(h.conns, k)
+	h.mu.Unlock()
+	if c != nil {
+		_ = c.ws.Close()
+	}
+}
+
+// DisconnectUser closes the live sockets of all of a user's devices. Account
+// deletion calls it for the same reason revocation calls Disconnect.
+func (h *Hub) DisconnectUser(userID string) {
+	var closing []*conn
+	h.mu.Lock()
+	for k, c := range h.conns {
+		if k.userID == userID {
+			closing = append(closing, c)
+			delete(h.conns, k)
+		}
+	}
+	h.mu.Unlock()
+	for _, c := range closing {
+		_ = c.ws.Close()
+	}
+}
+
 // NotifyMessage sends a message envelope to a connected device, or triggers a
 // push wakeup if the device is offline or its socket just failed (audit F-08).
 func (h *Hub) NotifyMessage(userID string, deviceID int, env api.Envelope) {

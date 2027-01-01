@@ -11,8 +11,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/quietly-messenger/quietly-crypto/cryptocore"
@@ -107,23 +109,57 @@ type SignedRequest struct {
 	Timestamp int64     `json:"timestamp"`
 	Nonce     string    `json:"nonce"`
 	Recipient Recipient `json:"recipient"`
-	Sealed    Bytes     `json:"sealed"`
-	Signature Bytes     `json:"signature"`
+	// DeliveryToken is the recipient device's delivery token (§6), fetched by
+	// the originating client exactly as for a local submission. The receiving
+	// gateway checks it, so a certified peer is no more of an open relay into
+	// this server than an anonymous C2S sender (audit M4).
+	DeliveryToken Bytes `json:"delivery_token"`
+	Sealed        Bytes `json:"sealed"`
+	Signature     Bytes `json:"signature"`
 }
 
-// canonical builds the bytes a SignedRequest signs.
+// canonical builds the bytes a SignedRequest signs:
+//
+//	"quietly/1 s2s" || 0x00 || v || 0x00 || domain || 0x00 || timestamp ||
+//	0x00 || nonce || 0x00 || recipient_user_id || 0x00 || recipient_device_id ||
+//	0x00 || hex(SHA-256(delivery_token)) || 0x00 || hex(SHA-256(sealed))
+//
+// Every field the receiver acts on is covered (audit M2). Earlier drafts left
+// out the recipient and version, so anyone who saw a delivery in transit —
+// or the receiving server itself — could re-address it to a different device,
+// or replay it against another gateway (nonce caches are per gateway), under
+// the sender server's valid signature. Variable-length text fields are
+// NUL-separated; the receiver rejects fields that contain NUL (see
+// validFields), so the encoding is unambiguous.
 func (r SignedRequest) canonical() []byte {
-	h := sha256.Sum256(r.Sealed)
+	sealed := sha256.Sum256(r.Sealed)
+	token := sha256.Sum256(r.DeliveryToken)
 	out := []byte(DomainS2S)
-	out = append(out, 0x00)
-	out = append(out, r.Domain...)
-	out = append(out, 0x00)
-	out = append(out, fmt.Sprintf("%d", r.Timestamp)...)
-	out = append(out, 0x00)
-	out = append(out, r.Nonce...)
-	out = append(out, 0x00)
-	out = append(out, fmt.Sprintf("%x", h)...)
+	for _, f := range []string{
+		r.Version,
+		r.Domain,
+		strconv.FormatInt(r.Timestamp, 10),
+		r.Nonce,
+		r.Recipient.UserID,
+		strconv.Itoa(r.Recipient.DeviceID),
+		hex.EncodeToString(token[:]),
+		hex.EncodeToString(sealed[:]),
+	} {
+		out = append(out, 0x00)
+		out = append(out, f...)
+	}
 	return out
+}
+
+// validFields rejects NUL bytes in the free-text fields that canonical()
+// separates with NUL, keeping the signed encoding injective.
+func (r SignedRequest) validFields() bool {
+	for _, f := range []string{r.Version, r.Domain, r.Nonce, r.Recipient.UserID} {
+		if strings.IndexByte(f, 0x00) >= 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Sign signs the request with the sending server's identity key.
@@ -138,7 +174,7 @@ func (r *SignedRequest) Sign(serverPriv []byte) error {
 
 // Verify checks the request signature against the sending server's public key.
 func (r SignedRequest) Verify(serverPub []byte) bool {
-	if len(r.Signature) != cryptocore.SignatureSize {
+	if len(r.Signature) != cryptocore.SignatureSize || !r.validFields() {
 		return false
 	}
 	return cryptocore.VerifyIdentitySignature(serverPub, r.canonical(), r.Signature)
@@ -158,18 +194,28 @@ const MaxClockSkew = 5 * time.Minute
 
 // VerifyDelivery checks that the certificate is valid (against the trust
 // service public key, including its expiry) and not revoked, that the request
-// comes from the certified domain, that its timestamp is fresh, that its
-// signature verifies against the certificate's public key, and — when replay
-// is non-nil — that its nonce has not been seen. replay(domain, nonce) must
-// return true only on the first sighting of a nonce.
-func VerifyDelivery(tsPub []byte, revoked func(domain string) bool, replay func(domain, nonce string) bool, now time.Time, d DeliveryRequest) bool {
+// comes from the certified domain, uses this protocol version, has a fresh
+// timestamp and a signature that verifies against the certificate's public
+// key, and — when replay is non-nil — that its nonce has not been seen.
+//
+// revoked(domain, publicKey) must report true when the trust service has
+// revoked the domain OR when publicKey is not the key it currently certifies
+// for that domain (audit M3). Revocation keyed on the domain alone was undone
+// by re-issuing the domain, which silently re-validated every older
+// certificate — including the compromised key that prompted the revocation —
+// until its not_after. replay(domain, nonce) must return true only on the
+// first sighting of a nonce.
+func VerifyDelivery(tsPub []byte, revoked func(domain string, publicKey []byte) bool, replay func(domain, nonce string) bool, now time.Time, d DeliveryRequest) bool {
 	if !VerifyCert(tsPub, d.Cert, now) {
 		return false
 	}
-	if revoked != nil && revoked(d.Cert.Domain) {
+	if revoked != nil && revoked(d.Cert.Domain, d.Cert.PublicKey) {
 		return false
 	}
 	if d.Request.Domain != d.Cert.Domain {
+		return false
+	}
+	if d.Request.Version != Version {
 		return false
 	}
 	ts := time.UnixMilli(d.Request.Timestamp)
@@ -184,3 +230,6 @@ func VerifyDelivery(tsPub []byte, revoked func(domain string) bool, replay func(
 	}
 	return true
 }
+
+// Version is the protocol version an S2S request must carry.
+const Version = "quietly/1"

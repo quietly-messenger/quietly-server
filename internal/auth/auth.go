@@ -120,8 +120,11 @@ func authenticate(r *http.Request, store DeviceStore, authSkew time.Duration, no
 	if d := time.Since(time.UnixMilli(timestampMS)); d > authSkew || -d > authSkew {
 		return nil, api.Errorf(api.CodeTimestampOutOfWindow, "timestamp outside window")
 	}
-	if !nonces.CheckAndAdd(nonce, time.Now()) {
-		return nil, api.Errorf(api.CodeNonceReplayed, "nonce replayed")
+	// The nonce is a fixed-size value (§5.2: base64url of 16 bytes, 22 chars).
+	// Rejecting anything else up front stops a caller from parking up to
+	// MaxHeaderBytes per entry in the replay cache (audit M1).
+	if !validNonce(nonce) {
+		return nil, api.Errorf(api.CodeSignatureMissing, "malformed X-Quietly-Nonce")
 	}
 
 	dev, err := store.GetDevice(r.Context(), userID, deviceID)
@@ -163,7 +166,28 @@ func authenticate(r *http.Request, store DeviceStore, authSkew time.Duration, no
 	if !qcauth.VerifyRequest(dev.IdentityKeySig, r.Method, r.URL.RequestURI(), timestampMS, nonce, body, sig) {
 		return nil, api.Errorf(api.CodeSignatureInvalid, "signature does not verify")
 	}
+	// Record the nonce only once the request is proven authentic, and scope it
+	// to the signing device (audit M1). Recording it before the signature check
+	// let any unauthenticated client fill the bounded cache with junk, rotating
+	// genuine nonces out and re-opening the replay window for a captured
+	// request. Only a device's own signed requests can now occupy its entries.
+	if !nonces.CheckAndAdd(userID+"."+strconv.Itoa(deviceID)+"|"+nonce, time.Now()) {
+		return nil, api.Errorf(api.CodeNonceReplayed, "nonce replayed")
+	}
 	return dev, nil
+}
+
+// nonceLen is the base64url (no padding) length of the 16-byte nonce (§5.2).
+const nonceLen = 22
+
+// validNonce reports whether n is exactly 22 base64url characters decoding to
+// 16 bytes.
+func validNonce(n string) bool {
+	if len(n) != nonceLen {
+		return false
+	}
+	b, err := base64.RawURLEncoding.DecodeString(n)
+	return err == nil && len(b) == 16
 }
 
 func parseDeviceHeader(h string) (string, int, error) {

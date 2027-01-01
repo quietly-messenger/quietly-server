@@ -254,3 +254,24 @@ func TestMarshalFrame(t *testing.T) {
 		t.Fatalf("frame json=%s", b)
 	}
 }
+
+// TestDisconnectClosesRevokedDeviceSocket is the regression test for audit L3.
+func TestDisconnectClosesRevokedDeviceSocket(t *testing.T) {
+	hub := ws.NewHub(ws.Options{})
+	srv := serve(t, hub, "u1", 2)
+	c, err := dial(t, srv, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	waitFor(t, "socket registration", func() bool { return hub.Connected("u1", 2) })
+
+	hub.Disconnect("u1", 2)
+	if hub.Connected("u1", 2) {
+		t.Fatal("device still registered after Disconnect")
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := c.ReadMessage(); err == nil {
+		t.Fatal("socket still open after Disconnect")
+	}
+}

@@ -8,10 +8,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -39,16 +41,27 @@ const (
 	revocationPoll = 30 * time.Second
 )
 
-// revocationCache holds the trust service's revocation view.
+// revocationCache holds the trust service's revocation view: which domains
+// are revoked and which public key each domain is currently certified for.
 type revocationCache struct {
 	mu      sync.RWMutex
 	revoked map[string]bool
+	keys    map[string][]byte
 }
 
-func (rc *revocationCache) isRevoked(domain string) bool {
+// isRevoked reports whether a certificate for domain with publicKey must be
+// refused: the domain is revoked, unknown to the trust service, or publicKey
+// is not its current key (audit M3). Matching the key, not just the domain,
+// means re-issuing a domain after a key compromise retires the old key
+// instead of silently re-validating it until its not_after.
+func (rc *revocationCache) isRevoked(domain string, publicKey []byte) bool {
 	rc.mu.RLock()
 	defer rc.mu.RUnlock()
-	return rc.revoked[domain]
+	if rc.revoked[domain] {
+		return true
+	}
+	cur, ok := rc.keys[domain]
+	return !ok || !bytes.Equal(cur, publicKey)
 }
 
 // refresh fetches GET /servers from the trust service and replaces the cache.
@@ -63,33 +76,51 @@ func (rc *revocationCache) refresh(client *http.Client, base string) error {
 		return errors.New("trust service returned " + resp.Status)
 	}
 	var body struct {
-		Servers map[string]bool `json:"servers"`
+		Servers map[string]bool             `json:"servers"`
+		Keys    map[string]federation.Bytes `json:"keys"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&body); err != nil {
 		return err
+	}
+	keys := make(map[string][]byte, len(body.Keys))
+	for d, k := range body.Keys {
+		keys[d] = k
 	}
 	rc.mu.Lock()
 	rc.revoked = body.Servers
+	rc.keys = keys
 	rc.mu.Unlock()
 	return nil
 }
 
 // deliveryStore is the storage subset /deliver needs.
 type deliveryStore interface {
+	message.RecipientStore
 	EnqueueMessage(ctx context.Context, m *storage.Message) error
 }
 
-// enqueueDelivery applies §12.13's envelope rules and §15's limits before
-// storing a federated delivery, exactly as message.Submit does on the C2S
-// path: a peer must not be able to queue envelopes larger or longer-lived
-// than the protocol promises (audit F-25).
-func enqueueDelivery(ctx context.Context, store deliveryStore, limits config.Limits, d federation.DeliveryRequest, now time.Time) error {
+// enqueueDelivery applies §12.13's envelope and recipient rules and §15's
+// limits before storing a federated delivery, exactly as message.Submit does
+// on the C2S path.
+//
+// Audit M4: the gateway used to enqueue for whatever (user_id, device_id) the
+// peer named — no delivery token, no check that the device exists or is not
+// revoked. Any certified server was therefore an unmetered relay into every
+// local queue (revoked devices included), and a malformed recipient surfaced
+// as a 500. It now goes through message.AdmitRecipient: the originating
+// client's delivery token (signed into the request) must match, and the same
+// per-recipient meter and queue cap apply.
+func enqueueDelivery(ctx context.Context, store deliveryStore, limits config.Limits, recipients *ratelimit.Limiter, d federation.DeliveryRequest, now time.Time) error {
 	if err := message.ValidateSealed(limits, d.Request.Sealed); err != nil {
 		return err
 	}
+	rcpt := api.Recipient{UserID: d.Request.Recipient.UserID, DeviceID: d.Request.Recipient.DeviceID}
+	if err := message.AdmitRecipient(ctx, store, limits, recipients, rcpt, d.Request.DeliveryToken); err != nil {
+		return err
+	}
 	m := &storage.Message{
-		RecipientUserID:   d.Request.Recipient.UserID,
-		RecipientDeviceID: d.Request.Recipient.DeviceID,
+		RecipientUserID:   rcpt.UserID,
+		RecipientDeviceID: rcpt.DeviceID,
 		Sealed:            d.Request.Sealed,
 		ServerTS:          now,
 		NotBefore:         message.NotBefore(now, limits.DeliveryJitterMs, nil),
@@ -123,12 +154,13 @@ func s2sRequestsPerMinute() int {
 
 // deliverHandler serves POST /deliver.
 type deliverHandler struct {
-	tsPub   []byte
-	revoked *revocationCache
-	replay  func(domain, nonce string) bool
-	store   deliveryStore
-	limits  config.Limits
-	limiter *ratelimit.Limiter
+	tsPub      []byte
+	revoked    *revocationCache
+	replay     func(domain, nonce string) bool
+	store      deliveryStore
+	limits     config.Limits
+	limiter    *ratelimit.Limiter // per peer address
+	recipients *ratelimit.Limiter // per recipient device (audit M5); nil disables
 }
 
 func (h *deliverHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -151,7 +183,7 @@ func (h *deliverHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if err := enqueueDelivery(r.Context(), h.store, h.limits, d, time.Now()); err != nil {
+	if err := enqueueDelivery(r.Context(), h.store, h.limits, h.recipients, d, time.Now()); err != nil {
 		if ae := api.AsAPIError(err); ae != nil {
 			http.Error(w, ae.Message, ae.Status)
 			return
@@ -173,7 +205,8 @@ func peerKey(r *http.Request) string {
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	return host
+	// IPv6 peers are metered per /64 (audit M6).
+	return ratelimit.AddressKey(host)
 }
 
 func main() {
@@ -224,12 +257,13 @@ func main() {
 	mux := http.NewServeMux()
 	perMinute := s2sRequestsPerMinute()
 	mux.Handle("/deliver", &deliverHandler{
-		tsPub:   tsPub,
-		revoked: revoked,
-		replay:  replay,
-		store:   store,
-		limits:  limits,
-		limiter: ratelimit.New(float64(perMinute)/60.0, perMinute, 10000),
+		tsPub:      tsPub,
+		revoked:    revoked,
+		replay:     replay,
+		store:      store,
+		limits:     limits,
+		limiter:    ratelimit.New(float64(perMinute)/60.0, perMinute, 10000),
+		recipients: message.NewRecipientLimiter(limits),
 	})
 
 	addr := os.Getenv("GATEWAY_ADDR")

@@ -208,7 +208,7 @@ func TestCreateDeviceConcurrentAssignsDistinctIDs(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			created, err := st.CreateDevice(ctx, devices[i], nil)
+			created, err := st.CreateDevice(ctx, devices[i], nil, 0)
 			if err != nil {
 				errs[i] = err
 				return
@@ -518,7 +518,7 @@ func TestMessageLifecycle(t *testing.T) {
 
 	d2 := testDevice(t)
 	d2.UserID = u.ID
-	if _, err := st.CreateDevice(ctx, d2, nil); err != nil {
+	if _, err := st.CreateDevice(ctx, d2, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -734,7 +734,7 @@ func TestRevokeDevicePurgesQueuedMessages(t *testing.T) {
 
 	d2 := testDevice(t)
 	d2.UserID = u.ID
-	if _, err := st.CreateDevice(ctx, d2, nil); err != nil {
+	if _, err := st.CreateDevice(ctx, d2, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1013,7 +1013,7 @@ func TestDeleteAccountHoldAndCascade(t *testing.T) {
 	d2 := testDevice(t)
 	d2.UserID = u.ID
 	d2.ID = 0
-	if _, err := st.CreateDevice(ctx, d2, nil); err != nil {
+	if _, err := st.CreateDevice(ctx, d2, nil, 10); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1097,5 +1097,84 @@ func TestDeleteAccountHoldAndCascade(t *testing.T) {
 	}
 	if _, _, err := st.CreateAccountWithDevice(ctx, "alice", testDevice(t), nil); err != nil {
 		t.Fatalf("re-register after prune: %v", err)
+	}
+}
+
+// TestCreateDeviceEnforcesLimitAtomically is the regression test for audit L5:
+// concurrent registrations must not exceed maxActive, because the count and
+// the insert run under the same user-row lock.
+func TestCreateDeviceEnforcesLimitAtomically(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	u, _ := mustAccount(t, st, "dora") // device 1 is active
+
+	const maxActive, attempts = 3, 8
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	created, limited := 0, 0
+	for i := 0; i < attempts; i++ {
+		d := testDevice(t)
+		d.UserID = u.ID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := st.CreateDevice(ctx, d, nil, maxActive)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				created++
+			case errors.Is(err, storage.ErrLimitExceeded):
+				limited++
+			default:
+				t.Errorf("CreateDevice: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if created != maxActive-1 || limited != attempts-(maxActive-1) {
+		t.Fatalf("created=%d limited=%d, want %d and %d", created, limited, maxActive-1, attempts-(maxActive-1))
+	}
+	n, err := st.CountActiveDevices(ctx, u.ID)
+	if err != nil || n != maxActive {
+		t.Fatalf("active devices = %d (err %v), want %d", n, err, maxActive)
+	}
+}
+
+// TestPrekeyIDsUseTheFullU32Range is the regression test for audit L6.
+func TestPrekeyIDsUseTheFullU32Range(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	u, d := mustAccount(t, st, "erin")
+	big := uint32(4294967295)
+	if err := st.AddOneTimePreKeys(ctx, u.ID, d.ID, []storage.OneTimePreKey{{ID: big, PublicKey: rb(t, 32)}}); err != nil {
+		t.Fatalf("add prekey id 2^32-1: %v", err)
+	}
+	if err := st.UpdateSignedPreKey(ctx, u.ID, d.ID, big, rb(t, 32), rb(t, 64)); err != nil {
+		t.Fatalf("signed prekey id 2^32-1: %v", err)
+	}
+	got, err := st.GetDevice(ctx, u.ID, d.ID)
+	if err != nil || got.SignedPreKeyID != big {
+		t.Fatalf("signed prekey id round trip = %d (err %v)", got.SignedPreKeyID, err)
+	}
+	p, err := st.IssueOneTimePreKey(ctx, u.ID, d.ID, time.Now().Truncate(24*time.Hour))
+	if err != nil || p == nil {
+		t.Fatalf("issue: %v", err)
+	}
+}
+
+func TestCountQueuedMessages(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	u, d := mustAccount(t, st, "finn")
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		if err := st.EnqueueMessage(ctx, &storage.Message{RecipientUserID: u.ID, RecipientDeviceID: d.ID, Sealed: []byte("x"), ServerTS: now, TTLExpiresAt: now.Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := st.CountQueuedMessages(ctx, u.ID, d.ID)
+	if err != nil || n != 3 {
+		t.Fatalf("CountQueuedMessages = %d (err %v), want 3", n, err)
 	}
 }

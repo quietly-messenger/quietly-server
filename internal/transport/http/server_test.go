@@ -463,7 +463,7 @@ func TestDeleteAccountHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created2, err := store.CreateDevice(ctx, d2, prekeys2)
+	created2, err := store.CreateDevice(ctx, d2, prekeys2, limits.MaxDevicesPerAccount)
 	if err != nil {
 		t.Fatal(err)
 	}

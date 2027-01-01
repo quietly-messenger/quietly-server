@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -23,6 +24,29 @@ type fakeDeliveryStore struct {
 	m   *storage.Message
 	err error
 	n   int
+
+	revoked bool
+	queued  int
+}
+
+// testToken is the recipient device's delivery token in these tests.
+var testToken = []byte("0123456789abcdef0123456789abcdef")
+
+func (f *fakeDeliveryStore) GetDevice(_ context.Context, userID string, deviceID int) (*storage.Device, error) {
+	if deviceID != 1 {
+		return nil, storage.ErrNotFound
+	}
+	h := sha256.Sum256(testToken)
+	d := &storage.Device{UserID: userID, ID: deviceID, DeliveryTokenHash: h[:]}
+	if f.revoked {
+		now := time.Now()
+		d.RevokedAt = &now
+	}
+	return d, nil
+}
+
+func (f *fakeDeliveryStore) CountQueuedMessages(context.Context, string, int) (int, error) {
+	return f.queued, nil
 }
 
 func (f *fakeDeliveryStore) EnqueueMessage(_ context.Context, m *storage.Message) error {
@@ -38,6 +62,7 @@ func delivery(sealed []byte) federation.DeliveryRequest {
 	d := federation.DeliveryRequest{}
 	d.Request.Recipient.UserID = "11111111-2222-4333-8444-555555555555"
 	d.Request.Recipient.DeviceID = 1
+	d.Request.DeliveryToken = testToken
 	d.Request.Sealed = sealed
 	return d
 }
@@ -56,7 +81,7 @@ func TestEnqueueDeliveryEnforcesEnvelopeLimits(t *testing.T) {
 
 	t.Run("oversized blob is rejected", func(t *testing.T) {
 		store := &fakeDeliveryStore{}
-		err := enqueueDelivery(ctx, store, limits, delivery(make([]byte, limits.SealedBlobMax+1)), now)
+		err := enqueueDelivery(ctx, store, limits, nil, delivery(make([]byte, limits.SealedBlobMax+1)), now)
 		if ae := api.AsAPIError(err); ae == nil || ae.Code != api.CodePayloadTooLarge {
 			t.Fatalf("error = %v, want payload_too_large", err)
 		}
@@ -67,7 +92,7 @@ func TestEnqueueDeliveryEnforcesEnvelopeLimits(t *testing.T) {
 
 	t.Run("empty blob is rejected", func(t *testing.T) {
 		store := &fakeDeliveryStore{}
-		err := enqueueDelivery(ctx, store, limits, delivery(nil), now)
+		err := enqueueDelivery(ctx, store, limits, nil, delivery(nil), now)
 		if ae := api.AsAPIError(err); ae == nil || ae.Code != api.CodeInvalidPayload {
 			t.Fatalf("error = %v, want invalid_payload", err)
 		}
@@ -75,7 +100,7 @@ func TestEnqueueDeliveryEnforcesEnvelopeLimits(t *testing.T) {
 
 	t.Run("blob at the limit gets the configured TTL", func(t *testing.T) {
 		store := &fakeDeliveryStore{}
-		if err := enqueueDelivery(ctx, store, limits, delivery(make([]byte, limits.SealedBlobMax)), now); err != nil {
+		if err := enqueueDelivery(ctx, store, limits, nil, delivery(make([]byte, limits.SealedBlobMax)), now); err != nil {
 			t.Fatalf("enqueue: %v", err)
 		}
 		if store.m == nil {
@@ -96,7 +121,7 @@ func TestEnqueueDeliveryEnforcesEnvelopeLimits(t *testing.T) {
 		jittered := limits
 		jittered.DeliveryJitterMs = 5000
 		store := &fakeDeliveryStore{}
-		if err := enqueueDelivery(ctx, store, jittered, delivery([]byte("sealed!!")), now); err != nil {
+		if err := enqueueDelivery(ctx, store, jittered, nil, delivery([]byte("sealed!!")), now); err != nil {
 			t.Fatalf("enqueue: %v", err)
 		}
 		if store.m.NotBefore.Before(now) || store.m.NotBefore.After(now.Add(5000*time.Millisecond)) {
@@ -106,7 +131,7 @@ func TestEnqueueDeliveryEnforcesEnvelopeLimits(t *testing.T) {
 
 	t.Run("storage failure surfaces as a plain error", func(t *testing.T) {
 		store := &fakeDeliveryStore{err: errors.New("db down")}
-		err := enqueueDelivery(ctx, store, limits, delivery([]byte("sealed!!")), now)
+		err := enqueueDelivery(ctx, store, limits, nil, delivery([]byte("sealed!!")), now)
 		if err == nil || api.AsAPIError(err) != nil {
 			t.Fatalf("error = %v, want a non-API error", err)
 		}
@@ -138,12 +163,13 @@ func newDeliverFixture(t *testing.T, perMinute int, certExpiry time.Time) *deliv
 	d := federation.DeliveryRequest{
 		Cert: cert,
 		Request: federation.SignedRequest{
-			Version:   "quietly/1",
-			Domain:    "a.example",
-			Timestamp: now.UnixMilli(),
-			Nonce:     "nonce-1",
-			Recipient: federation.Recipient{UserID: "7c9e6679-7425-40de-944b-e07fc1f90ae7", DeviceID: 1},
-			Sealed:    []byte("sealed"),
+			Version:       "quietly/1",
+			Domain:        "a.example",
+			Timestamp:     now.UnixMilli(),
+			Nonce:         "nonce-1",
+			Recipient:     federation.Recipient{UserID: "7c9e6679-7425-40de-944b-e07fc1f90ae7", DeviceID: 1},
+			DeliveryToken: testToken,
+			Sealed:        []byte("sealed"),
 		},
 	}
 	if err := d.Request.Sign(server.PrivateKey); err != nil {
@@ -155,7 +181,7 @@ func newDeliverFixture(t *testing.T, perMinute int, certExpiry time.Time) *deliv
 	return &deliverFixture{
 		handler: &deliverHandler{
 			tsPub:   ts.PublicKey,
-			revoked: &revocationCache{},
+			revoked: &revocationCache{keys: map[string][]byte{"a.example": server.PublicKey}},
 			replay:  func(string, string) bool { return true },
 			store:   st,
 			limits:  config.DefaultLimits(),
@@ -216,5 +242,53 @@ func TestDeliverRejectsExpiredCert(t *testing.T) {
 	}
 	if f.store.n != 0 {
 		t.Fatal("expired delivery reached storage")
+	}
+}
+
+// TestEnqueueDeliveryAppliesRecipientRules is the regression test for audit
+// M4: a federated delivery must pass the same recipient checks as a local
+// submission.
+func TestEnqueueDeliveryAppliesRecipientRules(t *testing.T) {
+	limits := config.DefaultLimits()
+	ctx := context.Background()
+	now := time.Now()
+	cases := map[string]struct {
+		mutate func(d *federation.DeliveryRequest, s *fakeDeliveryStore)
+		want   api.ErrorCode
+	}{
+		"wrong token":    {func(d *federation.DeliveryRequest, _ *fakeDeliveryStore) { d.Request.DeliveryToken = []byte("nope") }, api.CodeDeliveryRejected},
+		"missing token":  {func(d *federation.DeliveryRequest, _ *fakeDeliveryStore) { d.Request.DeliveryToken = nil }, api.CodeDeliveryRejected},
+		"unknown device": {func(d *federation.DeliveryRequest, _ *fakeDeliveryStore) { d.Request.Recipient.DeviceID = 9 }, api.CodeDeliveryRejected},
+		"malformed user": {func(d *federation.DeliveryRequest, _ *fakeDeliveryStore) { d.Request.Recipient.UserID = "x" }, api.CodeDeliveryRejected},
+		"revoked device": {func(_ *federation.DeliveryRequest, s *fakeDeliveryStore) { s.revoked = true }, api.CodeDeliveryRejected},
+		"queue full":     {func(_ *federation.DeliveryRequest, s *fakeDeliveryStore) { s.queued = limits.MaxQueuedPerDevice }, api.CodeRateLimited},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			store := &fakeDeliveryStore{}
+			d := delivery([]byte("sealed!!"))
+			c.mutate(&d, store)
+			err := enqueueDelivery(ctx, store, limits, nil, d, now)
+			if ae := api.AsAPIError(err); ae == nil || ae.Code != c.want {
+				t.Fatalf("error = %v, want %s", err, c.want)
+			}
+			if store.n != 0 {
+				t.Fatal("rejected delivery reached storage")
+			}
+		})
+	}
+}
+
+// TestDeliverRejectsSupersededKey covers audit M3 on the live handler: after
+// the trust service re-issues the domain with a new key, a certificate for the
+// old key is refused even though it is unexpired and its domain not revoked.
+func TestDeliverRejectsSupersededKey(t *testing.T) {
+	f := newDeliverFixture(t, 10, time.Now().Add(time.Hour))
+	f.handler.revoked.keys = map[string][]byte{"a.example": make([]byte, 32)}
+	if got := f.post(t, "203.0.113.9:4444", "").Code; got != http.StatusForbidden {
+		t.Fatalf("superseded key status = %d, want 403", got)
+	}
+	if f.store.n != 0 {
+		t.Fatal("delivery under a superseded key reached storage")
 	}
 }

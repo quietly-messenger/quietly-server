@@ -24,12 +24,13 @@ func newDelivery(t *testing.T, now time.Time) (tsPub, tsPriv []byte, d federatio
 		t.Fatal(err)
 	}
 	req := federation.SignedRequest{
-		Version:   "quietly/1",
-		Domain:    "a.example",
-		Timestamp: now.UnixMilli(),
-		Nonce:     "nonce-1",
-		Recipient: federation.Recipient{UserID: "7c9e6679-7425-40de-944b-e07fc1f90ae7", DeviceID: 1},
-		Sealed:    []byte("sealed-bytes"),
+		Version:       "quietly/1",
+		Domain:        "a.example",
+		Timestamp:     now.UnixMilli(),
+		Nonce:         "nonce-1",
+		Recipient:     federation.Recipient{UserID: "7c9e6679-7425-40de-944b-e07fc1f90ae7", DeviceID: 1},
+		DeliveryToken: []byte("token"),
+		Sealed:        []byte("sealed-bytes"),
 	}
 	if err := req.Sign(server.PrivateKey); err != nil {
 		t.Fatal(err)
@@ -60,7 +61,7 @@ func TestVerifyDeliveryRejectsTampering(t *testing.T) {
 		}
 	})
 	t.Run("revoked domain", func(t *testing.T) {
-		revoked := func(domain string) bool { return domain == "a.example" }
+		revoked := func(domain string, _ []byte) bool { return domain == "a.example" }
 		if federation.VerifyDelivery(tsPub, revoked, nil, now, d) {
 			t.Fatal("revoked domain accepted")
 		}
@@ -179,5 +180,58 @@ func TestVerifyCertRejectsMalformed(t *testing.T) {
 	}
 	if federation.VerifyCert(ts.PublicKey, epoch, now) {
 		t.Fatal("cert with zero expiry accepted")
+	}
+}
+
+// TestSignatureCoversEveryField is the regression test for audit M2: every
+// field the receiving gateway acts on must be covered by the sender server's
+// signature, so a captured delivery cannot be re-addressed or replayed against
+// a different recipient.
+func TestSignatureCoversEveryField(t *testing.T) {
+	now := time.Now()
+	tsPub, _, d := newDelivery(t, now)
+	mutations := map[string]func(r *federation.SignedRequest){
+		"recipient user":   func(r *federation.SignedRequest) { r.Recipient.UserID = "11111111-1111-4111-8111-111111111111" },
+		"recipient device": func(r *federation.SignedRequest) { r.Recipient.DeviceID = 2 },
+		"delivery token":   func(r *federation.SignedRequest) { r.DeliveryToken = []byte("other") },
+		"sealed":           func(r *federation.SignedRequest) { r.Sealed = []byte("other") },
+		"nonce":            func(r *federation.SignedRequest) { r.Nonce = "nonce-2" },
+		"timestamp":        func(r *federation.SignedRequest) { r.Timestamp++ },
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			bad := d
+			mutate(&bad.Request)
+			if federation.VerifyDelivery(tsPub, nil, nil, now, bad) {
+				t.Fatalf("delivery with modified %s still verifies", name)
+			}
+		})
+	}
+	t.Run("version", func(t *testing.T) {
+		bad := d
+		bad.Request.Version = "quietly/2"
+		if federation.VerifyDelivery(tsPub, nil, nil, now, bad) {
+			t.Fatal("wrong version accepted")
+		}
+	})
+	t.Run("NUL in a text field", func(t *testing.T) {
+		bad := d
+		bad.Request.Nonce = "a\x00b"
+		if federation.VerifyDelivery(tsPub, nil, nil, now, bad) {
+			t.Fatal("NUL-bearing nonce accepted")
+		}
+	})
+}
+
+// TestRevocationIsBoundToTheKey checks that the revoked callback receives the
+// certificate's key, so a superseded key can be refused (audit M3).
+func TestRevocationIsBoundToTheKey(t *testing.T) {
+	now := time.Now()
+	tsPub, _, d := newDelivery(t, now)
+	current := append([]byte(nil), d.Cert.PublicKey...)
+	current[0] ^= 0xff // the trust service now certifies a different key
+	revoked := func(domain string, pub []byte) bool { return string(pub) != string(current) }
+	if federation.VerifyDelivery(tsPub, revoked, nil, now, d) {
+		t.Fatal("certificate for a superseded key accepted")
 	}
 }

@@ -206,7 +206,7 @@ func (s *Store) CreateAccountWithDevice(ctx context.Context, username string, d 
 
 // --- Devices ---
 
-func (s *Store) CreateDevice(ctx context.Context, d *storage.Device, prekeys []storage.OneTimePreKey) (*storage.Device, error) {
+func (s *Store) CreateDevice(ctx context.Context, d *storage.Device, prekeys []storage.OneTimePreKey, maxActive int) (*storage.Device, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -217,6 +217,21 @@ func (s *Store) CreateDevice(ctx context.Context, d *storage.Device, prekeys []s
 	// max(id)+1 a safe next-id assignment.
 	if _, err := tx.Exec(ctx, `SELECT id FROM users WHERE id = $1 FOR UPDATE`, d.UserID); err != nil {
 		return nil, mapErr(err)
+	}
+
+	// The active-device limit is enforced under the same user-row lock as the
+	// insert, so concurrent registrations cannot both pass a stale count and
+	// exceed max_devices_per_account (audit L5).
+	if maxActive > 0 {
+		var active int
+		if err := tx.QueryRow(ctx,
+			`SELECT COUNT(*) FROM devices WHERE user_id = $1 AND revoked_at IS NULL`,
+			d.UserID).Scan(&active); err != nil {
+			return nil, err
+		}
+		if active >= maxActive {
+			return nil, storage.ErrLimitExceeded
+		}
 	}
 
 	var deviceID int
@@ -569,6 +584,14 @@ func (s *Store) EnqueueMessage(ctx context.Context, m *storage.Message) error {
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 		m.ID, m.RecipientUserID, m.RecipientDeviceID, m.Sealed, m.ServerTS, m.NotBefore, m.TTLExpiresAt, hash)
 	return err
+}
+
+func (s *Store) CountQueuedMessages(ctx context.Context, userID string, deviceID int) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM messages WHERE recipient_user_id = $1 AND recipient_device_id = $2`,
+		userID, deviceID).Scan(&n)
+	return n, err
 }
 
 func (s *Store) ListMessages(ctx context.Context, userID string, deviceID int, now time.Time, limit int) ([]storage.Message, error) {
