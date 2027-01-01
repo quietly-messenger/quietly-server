@@ -42,7 +42,7 @@ Signal's SPQR splits an ML-KEM exchange into small pieces across many messages, 
 
 200 messages a day cost about 1 MB per recipient device, comparable to one or two photos. Writing our own split ML-KEM would break the rule "protocols, not primitives".
 
-A throwaway Go model of §5 and §6 of the protocol was run with 60 random schedules of sending, reordering, replays and forgeries. All messages decrypted, every replay and forgery failed without changing state, and the sizes in the specification match. The rule for choosing between sessions (§5.5) was run separately as an abstract model over 20 000 random schedules with losses and always converged. Neither model covers prekey deletion, skipped-key limits or the recovery of §5.6. A full round trip with two ratchet steps took 1.5 ms, an ML-DSA-65 signature 1 ms and a verification 0.3 ms on a 2.8 GHz server core. The model is not in the repository and is no substitute for the tests in the plan.
+A throwaway Go model of §5 and §6 of the protocol was run with 60 random schedules of sending, reordering, replays and forgeries. All messages decrypted, every replay and forgery failed without changing state, and the sizes in the specification match. The rules for choosing between sessions, recovery and sending again (§5.5 to §5.7) were run separately as an abstract model with message ids: 11 scenarios with reordering, loss, withheld envelopes, unreadable prekeys, lost state and forged first messages, each with and without the recovery limit, 20 000 random schedules each. Both sides always ended in the same real session, no message was lost, and nothing was sent into a forged session while a confirmed one existed. The simpler rule of the first version failed in up to 17% of the schedules with forged first messages. Neither model covers holding, time limits in real hours, or a restored old copy whose chains still work. A full round trip with two ratchet steps took 1.5 ms, an ML-DSA-65 signature 1 ms and a verification 0.3 ms on a 2.8 GHz server core. The model is not in the repository and is no substitute for the tests in the plan.
 
 ### 3.3 Post-quantum authentication without signing conversations
 
@@ -104,6 +104,7 @@ Invites created by users are not included. They would need a record of who invit
 | ML-DSA-87 or SLH-DSA for the account key | 4.6 KB and at least 7.8 KB per signature. ML-DSA-65 is category 3, and the account key can be replaced. |
 | One Keystore key with ten uses for the PIN | The interface description expects hardware to enforce only a limit of one. |
 | Signing requests classically and only identities hybrid | Saves 4.5 KB on rare requests and leaves "delete my account" protected by Ed25519. |
+| A random salt in every message header against a repeated chain after a restored copy | 16 bytes and a changed format for a case that the start counter mostly catches and the sealed layer hides. Candidate for the next suite. |
 | Finding an account by the recovery code alone, through a lookup by key | One more public lookup on the server, to save typing a username. The server address has to be entered anyway. |
 | A server-signed statement "username = key" in the first message, to avoid a lookup | 3.4 KB more and a server key to manage, to hide something that the source address shows anyway. |
 | Deriving ratchet keys from the signed prekey, as in v1 | Gives nothing beyond `DH3`, and mixes two roles of one key. |
@@ -137,6 +138,7 @@ Two reviewers who had not written the draft went through it separately, one for 
 | A removed device could sign itself back in | §3.3, §3.5: account key only on the primary |
 | The phone's "10 guesses in hardware" would in practice be counted in software | `CLIENT_SECURITY.md` §3.2: ten single-use keys, no claim before a test |
 | A server could order clients to erase themselves | §3.7 |
+| Found while implementing: a forged first message with the same generation could replace a confirmed session. Fixing only that left dead ends and lost messages. | §5.5 to §5.7 rewritten, modelled, and checked by another reviewer |
 | An identity reset left the thief's copied device keys working | §3.6: a reset replaces everything |
 | The linking digits could be matched by trying, and the contact list left the phone before they were compared | §12.1: commit and reveal, two steps |
 | The clean-up after a duress erase could destroy a healthy account | `CLIENT_SECURITY.md` §4.2 |

@@ -76,7 +76,7 @@ The recovery code belongs to K4, because it cannot be added to an existing accou
 ## Done means
 
 - Every test from `quietly-crypto` passes on amd64 and arm64, with the same vectors read by a second implementation (a short Python script is enough).
-- Integration test of two clients against a real server: first contact both ways at once; a first message that is sent 30 hours late; a device that was off for 40 days; 3000 messages in one chain; loss and reordering; restart in the middle; power cut between commit and send; photo with an interrupted upload; block and token rotation; identity reset; restore with the new code after a reset, and refusal of the old one.
+- Integration test of two clients against a real server: first contact both ways at once; a first message that is sent 30 hours late; a device that was off for 40 days; 3000 messages in one chain; loss and reordering; forged first messages with the same, a higher and the highest generation; a message that only reached a session which lost the choice; restart in the middle; power cut between commit and send; photo with an interrupted upload; block and token rotation; identity reset; restore with the new code after a reset, and refusal of the old one.
 - A test server that lies: old lists, different lists for two users, `device_revoked` for everybody, no one-time prekeys. The client warns and never erases.
 - On a phone: kill the app at each step of the duress erase and check that the next start finishes it; 10 wrong PINs; biometrics added; restart.
 - A network capture shows only bucket sizes and no photo metadata.
