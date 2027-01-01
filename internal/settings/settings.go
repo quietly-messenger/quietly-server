@@ -71,10 +71,6 @@ type Settings struct {
 
 	RequestsPerMinute int
 	LookupsPerHour    int // each kind of first-contact lookup, per address
-
-	// V1TestRoutes serves protocol v1 next to v2 for client development. It
-	// works only on a loopback address.
-	V1TestRoutes bool
 }
 
 // reader collects every problem, so that an operator sees them all at once.
@@ -187,8 +183,6 @@ func Load() (*Settings, error) {
 
 		RequestsPerMinute: r.number("REQUESTS_PER_MINUTE", 120, 1, 1_000_000),
 		LookupsPerHour:    r.number("BUNDLE_FETCH_PER_HOUR", 60, 1, 1_000_000),
-
-		V1TestRoutes: r.flag("V1_TEST_ROUTES"),
 	}
 	r.addr(s)
 	r.hosts(s)
@@ -227,9 +221,6 @@ func (r *reader) addr(s *Settings) {
 	}
 	if s.PushInsecureDev && !loopback(host) {
 		r.fail("PUSH_ALLOW_INSECURE_DEV", "for local tests only: SERVER_ADDR must be a loopback address such as 127.0.0.1:8080")
-	}
-	if s.V1TestRoutes && !loopback(host) {
-		r.fail("V1_TEST_ROUTES", "protocol v1 is for local tests only: SERVER_ADDR must be a loopback address such as 127.0.0.1:8080")
 	}
 }
 

@@ -54,10 +54,13 @@ const (
 	CodeDeviceNotReady     Code = "device_not_ready"
 	CodeSuiteUnsupported   Code = "suite_unsupported"
 	CodeStorageFull        Code = "storage_full"
+	// CodeQueueFull means that the recipient's device takes no more messages
+	// until it has fetched some. Only holders of the contact token see it
+	// (§11.2).
+	CodeQueueFull Code = "queue_full"
 
 	// CodeConflict is a write that carries a version, or may happen only once,
-	// and lost against what is stored: a token version, a manifest id. The
-	// specification names no code for these cases.
+	// and lost against what is stored: a token version, a manifest id.
 	CodeConflict Code = "conflict"
 	// CodeNotFound is a path or an object that does not exist.
 	CodeNotFound Code = "not_found"
@@ -72,7 +75,7 @@ func (c Code) Status() int {
 		return http.StatusForbidden
 	case CodeDeviceUnknown, CodeUserNotFound, CodeNotFound:
 		return http.StatusNotFound
-	case CodeRateLimited:
+	case CodeRateLimited, CodeQueueFull:
 		return http.StatusTooManyRequests
 	case CodePayloadTooLarge:
 		return http.StatusRequestEntityTooLarge
@@ -96,7 +99,7 @@ type Error struct {
 	RetryAfter time.Duration
 	// Deleted is the owner's signed statement when the account of the calling
 	// device was deleted (§3.7).
-	Deleted *DeleteStatement
+	Deleted *AccountDeleted
 }
 
 func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
@@ -121,10 +124,10 @@ func CodeOf(err error) Code {
 }
 
 type errorBody struct {
-	V       string           `json:"v"`
-	Code    Code             `json:"code"`
-	Message string           `json:"message"`
-	Deleted *DeleteStatement `json:"account_deleted,omitempty"`
+	V       string          `json:"v"`
+	Code    Code            `json:"code"`
+	Message string          `json:"message"`
+	Deleted *AccountDeleted `json:"account_deleted,omitempty"`
 }
 
 // WriteJSON writes v with the given status. Nothing the server answers may be

@@ -7,7 +7,7 @@
 - Binary values are base64url without padding, decoded strictly: one value has one spelling. `b64(n)` below means n bytes.
 - Every JSON request body has `"v": "quietly/2"`; anything else is `version_mismatch`. Every answer with a body has it too.
 - Writes without a result answer `204` with an empty body. All answers are `Cache-Control: no-store`.
-- An error is `{ "v", "code", "message" }`. Branch on `code`. `rate_limited` comes with `Retry-After` in seconds, except where noted.
+- An error is `{ "v", "code", "message" }`. Branch on `code`. `rate_limited` comes with `Retry-After` in seconds.
 - User ids are lower-case UUIDs. Device ids are numbers. Times are Unix milliseconds.
 - **HOST** of a request signature is what the server knows from its `SERVER_HOSTS` setting: lower case, with the port unless it is 443, for example `localhost:8080`. The host name in a device list has the same form and stays the same for the life of the account.
 - The path that is signed includes the query string, exactly as it is sent.
@@ -22,7 +22,7 @@ X-Quietly-Nonce:     <b64(16)>
 X-Quietly-Signature: <b64(3373)>
 ```
 
-Error codes that `PROTOCOL.md` does not name:
+Two codes cover more than one case:
 
 | Code | HTTP | When |
 |---|---|---|
@@ -150,7 +150,7 @@ Errors: `list_conflict` (the account has another key or list by now), `signature
 
 ### `DELETE /v2/account`
 
-`{ "v", "timestamp": ms, "sig": b64(3373) }`, where `sig` signs user id and timestamp with the account key. The timestamp may be five minutes off. Afterwards the account's devices get `device_revoked` with `"account_deleted": { "timestamp", "sig" }` in the error, which is the statement they can check (§3.7).
+`{ "v", "timestamp": ms, "sig": b64(3373) }`, where `sig` signs user id and timestamp with the account key. The timestamp may be five minutes off. Afterwards the account's devices get `device_revoked` with `"account_deleted": { "timestamp", "sig", "resets": [ { "statement", "sig" } ] }` in the error. They can check the statement with the key that the resets lead to from the one they have pinned (§3.7).
 
 ## Messages
 
@@ -172,7 +172,7 @@ Not signed. Headers `X-Quietly-Version` and `X-Quietly-Delivery-Token: <b64(32)>
 | `payload_too_large` | above 64 KiB, or above 16 KiB with the intro token |
 | `invalid_payload` | not one of the padded sizes |
 | `rate_limited` with `Retry-After` | too many messages for this recipient, try later |
-| `rate_limited` **without** `Retry-After` | this device's queue is full; do not retry (§11.2) |
+| `queue_full` (429) | the queue for contacts of this device is full. With the intro token a full queue gives `delivery_rejected` |
 
 ### `GET /v2/messages?limit=100`
 

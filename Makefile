@@ -15,7 +15,7 @@ DEV_CERT_DIR := deploy/dev-certs
 DEV_CERT := $(DEV_CERT_DIR)/dev-cert.pem
 DEV_KEY := $(DEV_CERT_DIR)/dev-key.pem
 
-.PHONY: build run dev-server dev-cert test migrate-up migrate-down lint
+.PHONY: build run dev-server dev-cert test migrate-up lint
 
 ## build: compile the server binary to ./out
 build:
@@ -54,10 +54,6 @@ test:
 ## migrate-up: apply pending migrations
 migrate-up:
 	migrate -path migrations -database "$(DATABASE_URL)" up
-
-## migrate-down: roll back the last migration
-migrate-down:
-	migrate -path migrations -database "$(DATABASE_URL)" down 1
 
 ## lint: run golangci-lint
 lint:

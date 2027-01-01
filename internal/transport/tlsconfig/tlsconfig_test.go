@@ -1,6 +1,7 @@
 package tlsconfig
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -46,10 +47,10 @@ func TestHybridKeyExchange(t *testing.T) {
 	dial := func(c *tls.Config) (*tls.ConnectionState, error) {
 		a, b := net.Pipe()
 		defer func() { _ = a.Close(); _ = b.Close() }()
-		go func() { _ = tls.Server(b, cfg).Handshake() }()
+		go func() { _ = tls.Server(b, cfg).HandshakeContext(context.Background()) }()
 		c.InsecureSkipVerify = true //nolint:gosec // only the key exchange matters here
 		conn := tls.Client(a, c)
-		err := conn.Handshake()
+		err := conn.HandshakeContext(context.Background())
 		st := conn.ConnectionState()
 		return &st, err
 	}

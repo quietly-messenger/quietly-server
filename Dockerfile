@@ -1,4 +1,4 @@
-# Build the Quietly home server, trust service, or federation gateway.
+# Build the Quietly home server (or cmd/trust, which is not deployed yet).
 #
 #   docker build -t quietly-server --build-arg COMPONENT=server .
 #

@@ -88,15 +88,6 @@ func serve(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if cfg.V1TestRoutes {
-		slog.Warn("serving protocol v1 for local tests", "env", "V1_TEST_ROUTES")
-		v1, closeV1, err := v1Handler(ctx, pool)
-		if err != nil {
-			return err
-		}
-		defer closeV1()
-		srv.Router.Handle("/v1/*", v1)
-	}
 
 	tlsCfg, err := tlsconfig.FromEnv()
 	if err != nil {

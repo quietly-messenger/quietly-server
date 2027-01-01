@@ -29,7 +29,7 @@ type Caller struct {
 // Devices is the lookup that authentication needs.
 type Devices interface {
 	DeviceForAuth(ctx context.Context, userID string, deviceID uint16) (d *db.AuthDevice, removed bool, err error)
-	Deletion(ctx context.Context, userID string) (ts int64, statement []byte, err error)
+	Deletion(ctx context.Context, userID string) (*db.Deletion, error)
 }
 
 // Auth verifies requests.
@@ -190,10 +190,16 @@ func (a *Auth) lookup(ctx context.Context, q *Request) (*db.AuthDevice, error) {
 	// The account may have been deleted. Its other devices get the signed
 	// statement along, because they do not take this server's word for it
 	// (§3.7).
-	ts, statement, err := a.devices.Deletion(ctx, q.UserID)
+	gone, err := a.devices.Deletion(ctx, q.UserID)
 	if err == nil {
 		e := wire.Errorf(wire.CodeDeviceRevoked, "account deleted")
-		e.Deleted = &wire.DeleteStatement{TimestampMs: uint64(ts), Sig: statement}
+		e.Deleted = &wire.AccountDeleted{
+			DeleteStatement: wire.DeleteStatement{TimestampMs: uint64(gone.TS), Sig: gone.Statement},
+			Resets:          []wire.ResetStatement{},
+		}
+		for _, r := range gone.Resets {
+			e.Deleted.Resets = append(e.Deleted.Resets, wire.ResetStatement{Statement: r.Statement, Sig: r.Sig})
+		}
 		return nil, e
 	}
 	if !db.IsMissing(err) {

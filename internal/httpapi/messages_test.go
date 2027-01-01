@@ -173,16 +173,19 @@ func TestQueuesAreSeparateAndReportGaps(t *testing.T) {
 	for range 3 {
 		testkit.Intro(t, bob, 4<<10).Send(t, s.URL).Want(t, 202, "")
 	}
-	r := testkit.Intro(t, bob, 4<<10).Send(t, s.URL).Want(t, 429, wire.CodeRateLimited)
-	if r.Header.Get("Retry-After") != "" {
-		t.Error("a full queue must not invite to try again")
+	r := testkit.Intro(t, bob, 4<<10).Send(t, s.URL).Want(t, 403, wire.CodeDeliveryRejected)
+	// A stranger cannot tell a full queue from a wrong token.
+	wrong := testkit.To(bob, 4<<10)
+	wrong.Token = testkit.Random(32)
+	if w := wrong.Send(t, s.URL); !bytes.Equal(w.Body, r.Body) || w.Status != r.Status {
+		t.Errorf("wrong token: %s, full queue: %s", w.Body, r.Body)
 	}
 	// Strangers cannot push out contacts.
 	for range 5 {
 		testkit.To(bob, 4<<10).Send(t, s.URL).Want(t, 202, "")
 	}
 	for range 2 {
-		testkit.To(bob, 4<<10).Send(t, s.URL).Want(t, 429, wire.CodeRateLimited)
+		testkit.To(bob, 4<<10).Send(t, s.URL).Want(t, 429, wire.CodeQueueFull)
 	}
 	got := bob.Fetch()
 	if len(got.Messages) != 8 || got.Gap == nil || got.Gap.Contact != 2 || got.Gap.Intro != 1 || got.Gap.Since > got.Gap.Until {
@@ -193,7 +196,7 @@ func TestQueuesAreSeparateAndReportGaps(t *testing.T) {
 		bob.Call(http.MethodPost, "/v2/messages/ack", &wire.AckMessages{V: wire.Version, Gap: gap}).Want(t, 204, "")
 	}
 	// Another refusal comes in before the device confirms: it must not be lost.
-	testkit.To(bob, 4<<10).Send(t, s.URL).Want(t, 429, wire.CodeRateLimited)
+	testkit.To(bob, 4<<10).Send(t, s.URL).Want(t, 429, wire.CodeQueueFull)
 	ack(got.Gap.ID)
 	again := bob.Fetch()
 	if again.Gap == nil || again.Gap.Contact != 3 {

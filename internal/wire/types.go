@@ -252,6 +252,14 @@ type DeleteStatement struct {
 	Sig         Bytes  `json:"sig"`
 }
 
+// AccountDeleted goes with device_revoked when the account was deleted: the
+// statement, and the history of account keys that leads from any pinned key to
+// the one that signed it.
+type AccountDeleted struct {
+	DeleteStatement
+	Resets []ResetStatement `json:"resets"`
+}
+
 // DeleteAccount is DELETE /v2/account.
 type DeleteAccount struct {
 	V string `json:"v"`

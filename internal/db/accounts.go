@@ -201,16 +201,7 @@ func (s *Store) identity(ctx context.Context, where, arg string) (*Identity, err
 			if err != nil {
 				return err
 			}
-			rows, err = tx.Query(ctx, `
-				SELECT statement, sig FROM identity_resets
-				WHERE user_id = $1 ORDER BY seq`, a.UserID)
-			if err != nil {
-				return err
-			}
-			out.Resets, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (x Reset, err error) {
-				err = r.Scan(&x.Statement, &x.Sig)
-				return x, err
-			})
+			out.Resets, err = resets(ctx, tx, a.UserID)
 			return err
 		})
 	if err != nil {
@@ -406,12 +397,33 @@ func (s *Store) DeleteAccount(ctx context.Context, userID string, expectAIK []by
 	})
 }
 
-// Deletion returns the signed deletion statement of an account id, or
-// ErrNotFound if no such account was deleted.
-func (s *Store) Deletion(ctx context.Context, userID string) (ts int64, statement []byte, err error) {
-	err = s.pool.QueryRow(ctx, `SELECT statement_ts, statement FROM deleted_accounts WHERE user_id = $1`,
-		userID).Scan(&ts, &statement)
-	return ts, statement, notFound(err)
+// Deletion is what stays of a deleted account besides its reserved id.
+type Deletion struct {
+	TS        int64
+	Statement []byte
+	Resets    []Reset
+}
+
+// Deletion returns what stayed of an account id, or ErrNotFound if no such
+// account was deleted.
+func (s *Store) Deletion(ctx context.Context, userID string) (*Deletion, error) {
+	var d Deletion
+	err := s.pool.QueryRow(ctx, `SELECT statement_ts, statement FROM deleted_accounts WHERE user_id = $1`,
+		userID).Scan(&d.TS, &d.Statement)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	d.Resets, err = resets(ctx, s.pool, userID)
+	return &d, err
+}
+
+// resets returns the chain of account keys in order.
+func resets(ctx context.Context, q querier, userID string) ([]Reset, error) {
+	rows, err := q.Query(ctx, `SELECT statement, sig FROM identity_resets WHERE user_id = $1 ORDER BY seq`, userID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Reset])
 }
 
 // ErrNoManifest means that a device exists but has not uploaded prekeys yet.

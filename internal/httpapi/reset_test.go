@@ -279,3 +279,32 @@ func TestLookupsReturnTheWholeKeyHistory(t *testing.T) {
 		}
 	}
 }
+
+// A device that slept through a reset and then a deletion can still check who
+// deleted the account, from the key that it has pinned.
+func TestDeletionAfterAReset(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	phone := testkit.Register(t, s.URL, "alice")
+	_, key := newCode(t)
+	next, in := prepareReset(t, phone.Acc, s.URL, key)
+	sendReset(next, in).Want(t, 200, "")
+	next.DeleteAccount().Want(t, 204, "")
+
+	r := phone.Call(http.MethodGet, "/v2/account/state", nil).Want(t, 403, wire.CodeDeviceRevoked)
+	var e struct {
+		Deleted wire.AccountDeleted `json:"account_deleted"`
+	}
+	r.JSON(t, &e)
+	var chain []account.SignedReset
+	for _, x := range e.Deleted.Resets {
+		chain = append(chain, account.SignedReset{Statement: x.Statement, Signature: x.Sig})
+	}
+	pinned := phone.Acc.AIK.PublicKey()
+	if err := account.VerifyKeyChain(phone.Acc.ID, pinned, key.PublicKey(), chain); err != nil {
+		t.Fatalf("no chain from the pinned key: %v", err)
+	}
+	if err := account.VerifyDelete(key.PublicKey(), phone.Acc.ID, e.Deleted.TimestampMs, e.Deleted.Sig); err != nil {
+		t.Errorf("the statement does not verify: %v", err)
+	}
+}

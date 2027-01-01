@@ -199,8 +199,12 @@ func (s *Service) Submit(ctx context.Context, addr string, token []byte, in *wir
 	case errors.Is(err, db.ErrNotFound):
 		return nil, rejected()
 	case errors.Is(err, db.ErrQueueFull):
-		// No Retry-After: the sender should not try again (§11.2).
-		return nil, wire.Errorf(wire.CodeRateLimited, "the recipient's queue is full")
+		if e.Intro {
+			// Everybody has this token. Telling them would show when the phone
+			// empties its queue (§11.2).
+			return nil, rejected()
+		}
+		return nil, wire.Errorf(wire.CodeQueueFull, "the recipient's queue is full")
 	case err != nil:
 		return nil, err
 	}
