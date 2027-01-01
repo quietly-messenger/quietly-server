@@ -112,11 +112,13 @@ Protocol v2 is being built next to v1. Its endpoints live under `/v2`; the v1 ro
 make dev-server   # http://localhost:8080, needs PostgreSQL binaries or DATABASE_URL
 ```
 
-Registration is closed on a new server. The operator switches it without a restart:
+A new server takes new accounts only with an invite. The operator hands out invites and switches the mode without a restart:
 
 ```bash
 docker compose exec server quietly-server admin registration show
-docker compose exec server quietly-server admin registration open    # or: closed
+docker compose exec server quietly-server admin registration open    # or: invite, closed
+docker compose exec server quietly-server admin invite create        # one use, 7 days
+docker compose exec server quietly-server admin invite list
 ```
 
 ### Common commands

@@ -51,6 +51,8 @@ signed manifest  "manifest": b64, "manifest_sig": b64(3373), "one_time_prekeys":
   "server_time": 1798800000000 }
 ```
 
+`registration` is `open`, `invite` or `closed`.
+
 Each call gives a new challenge. It is for one registration attempt: once the server has checked the proof, it is spent, and a second try gets `pow_stale`.
 
 ## Accounts
@@ -61,14 +63,16 @@ Signed with the key in `record`.
 
 ```json
 { "v": "quietly/2", "username": "alice",
-  "pow": { "challenge": "b64(56)", "nonce": 4711 },
+  "pow": { "challenge": "b64(56)", "nonce": 4711 }, "invite": "b64(16)",
   "aik": "b64(1984)", "record": "b64(3229)",
   "list": "…", "list_sig": "…",
   "manifest": "…", "manifest_sig": "…", "one_time_prekeys": [ … ],
   "intro_token": "b64(32)", "contact_token": { "hash": "b64(32)", "ver": 1 } }
 ```
 
-`201`: `{ "v", "user_id", "device_id": 1, "username" }`. Errors: `username_invalid`, `username_taken`, `registration_closed`, `pow_invalid`, `pow_stale`, `signature_invalid`, `invalid_payload`, `conflict`.
+`201`: `{ "v", "user_id", "device_id": 1, "username" }`. Errors: `username_invalid`, `username_taken`, `registration_closed`, `invite_invalid`, `pow_invalid`, `pow_stale`, `signature_invalid`, `invalid_payload`, `conflict`.
+
+`invite` is the 16 bytes of the code, not its text. It is needed only if `registration` is `invite`, and otherwise neither checked nor used up. `invite_invalid` is the one answer for a code that is missing, unknown, expired, revoked or used up. The proof of work is spent then, so fetch a new challenge for the next try. `username_taken` does not use up the invite.
 
 `pow.nonce` is a JSON number. Both tokens start at version 1.
 

@@ -58,7 +58,15 @@ func (s *Service) Create(ctx context.Context, q *reqauth.Request, in *wire.Creat
 		return nil, err
 	}
 
-	switch err := s.store.CreateAccount(ctx, acc, dev); {
+	var invite []byte
+	if mode == ModeInvite {
+		// A missing code is looked up like a wrong one.
+		hash := sha256.Sum256(in.Invite)
+		invite = hash[:]
+	}
+	switch err := s.store.CreateAccount(ctx, acc, dev, invite); {
+	case errors.Is(err, db.ErrInviteInvalid):
+		return nil, wire.Errorf(wire.CodeInviteInvalid, "the invite is not valid")
 	case errors.Is(err, db.ErrUsernameTaken):
 		return nil, wire.Errorf(wire.CodeUsernameTaken, "username taken")
 	case errors.Is(err, db.ErrIDReserved):

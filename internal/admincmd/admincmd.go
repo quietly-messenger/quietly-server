@@ -14,7 +14,10 @@ import (
 )
 
 const usage = `usage:
-  quietly-server admin registration show | open | closed
+  quietly-server admin registration show | open | invite | closed
+  quietly-server admin invite create [--uses 1] [--expires 7d] [--label TEXT]
+  quietly-server admin invite list
+  quietly-server admin invite revoke <id>
 `
 
 // ErrUsage means that the command line was not understood; the usage text was
@@ -26,12 +29,17 @@ type Command struct {
 	Store  *db.Store
 	Stdout io.Writer
 	Stderr io.Writer
+	// Host is the name of this server in invite links, or "".
+	Host string
 }
 
 // Run executes the arguments after "admin".
 func (c *Command) Run(ctx context.Context, args []string) error {
 	if len(args) == 2 && args[0] == "registration" {
 		return c.registration(ctx, args[1])
+	}
+	if len(args) >= 1 && args[0] == "invite" {
+		return c.invite(ctx, args[1:])
 	}
 	return c.usage()
 }

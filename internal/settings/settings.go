@@ -132,6 +132,17 @@ func list(name string) []string {
 	return out
 }
 
+// PublicHost is the name of this server in invite links: the first one in
+// SERVER_HOSTS, or "" if there is no valid one.
+func PublicHost() string {
+	r, s := &reader{}, &Settings{}
+	r.hosts(s)
+	if len(s.Hosts) == 0 {
+		return ""
+	}
+	return s.Hosts[0]
+}
+
 // Load reads and checks the configuration.
 func Load() (*Settings, error) {
 	r := &reader{}
