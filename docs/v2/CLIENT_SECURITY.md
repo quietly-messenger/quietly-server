@@ -187,7 +187,7 @@ Decoding a picture is the most exposed code in the app. Rules are in protocol §
 ## 8. What this changes on screen
 
 - PIN setup and entry (digits or text), duress PIN setup with its limits, "this phone counts attempts in hardware: yes or no", waiting time between attempts.
-- **Recovery code:** shown at registration with "write it down", again in settings after the PIN, and an entry screen for it, on a computer and on a fresh installation. After a restore the app asks whether the lost phone was locked, and recommends a reset when in doubt.
+- **Recovery code:** shown at registration with "write it down", again in settings after the PIN, and an entry screen for it, on a computer and on a fresh installation. A fresh installation also asks for the server address and the username, because after a reset the account cannot be found from the code alone (protocol §3.5). Both screens say so, and the user confirms which linked devices stay. After a restore the app asks whether the lost phone was locked, and recommends a reset when in doubt.
 - Desktop: passphrase at start, PIN for a running app.
 - Message requests for unknown senders: accept, delete, block. No photos until accepted.
 - One safety number per contact and not per device. A grey line in the chat when a contact adds a device. When a safety number changes: a notice in the chat, and a stop on sending only if the contact was verified before (protocol §3.8).

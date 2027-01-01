@@ -104,6 +104,7 @@ Invites created by users are not included. They would need a record of who invit
 | ML-DSA-87 or SLH-DSA for the account key | 4.6 KB and at least 7.8 KB per signature. ML-DSA-65 is category 3, and the account key can be replaced. |
 | One Keystore key with ten uses for the PIN | The interface description expects hardware to enforce only a limit of one. |
 | Signing requests classically and only identities hybrid | Saves 4.5 KB on rare requests and leaves "delete my account" protected by Ed25519. |
+| Finding an account by the recovery code alone, through a lookup by key | One more public lookup on the server, to save typing a username. The server address has to be entered anyway. |
 | A server-signed statement "username = key" in the first message, to avoid a lookup | 3.4 KB more and a server key to manage, to hide something that the source address shows anyway. |
 | Deriving ratchet keys from the signed prekey, as in v1 | Gives nothing beyond `DH3`, and mixes two roles of one key. |
 | Separate thumbnail upload | A second object per photo that shows it is a photo. |

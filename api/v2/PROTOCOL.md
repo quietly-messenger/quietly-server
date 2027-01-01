@@ -208,7 +208,14 @@ mldsa_seed || ed25519_seed = HKDF-SHA256(code, Z32, info = "quietly/2 account-se
 
 `aik_alg` and not the suite goes into this derivation, so a code on paper survives a change of suite. The app shows the code at registration and later in settings after the PIN. Nothing about it is stored on the server.
 
-**Restoring** works the same on a linked computer and on a fresh installation: the user enters the code, the device derives `AIK` and `user_id`'s key, and sends `POST /v2/account/restore` with list `n + 1`, in which it is the primary and the old primary is gone. Other linked devices stay. A fresh installation adds its own record and manifest. The request is signed by the device's own `DSK`; what authorises it is the `AIK` signature on the list. It takes effect at once. All devices get a notice, contacts see only a grey "changed a device" line, and the safety number stays. The code restores identity and username, not messages.
+**Restoring** works on a linked computer and on a fresh installation:
+
+1. **Find the account.** A linked computer knows its `user_id` and asks only for the code. A fresh installation asks for the server address, the **username** and the code, and fetches `GET /v2/users/{username}`. The code alone is not enough: `user_id` comes from the **first** account key (§3.1), so after a reset (§3.6) it cannot be computed from the current code.
+2. **Check before sending.** The device derives `AIK` from the code. It follows the reset chain from `user_id` to the current key as in §3.1, compares that key with the derived one, and checks that the list verifies under it and names this username and server. If the code gives an earlier key of the chain, the app says that this code has been replaced. If it gives none of them, the app says that code and username do not belong together. In both cases nothing is sent to the server.
+3. **Choose the devices.** The app shows the other linked devices, and the user confirms which ones stay. This matters on a fresh installation, which has no older state to compare with: a server that hands out an old list could otherwise bring a removed device back. A linked computer also refuses a list older than its own.
+4. **Send** `POST /v2/account/restore` with list `n + 1`, in which this device is the primary and the old primary is gone. A fresh installation takes `next_device_id` as its id and adds its record and manifest; a linked computer keeps its id and keys.
+
+The request is signed by the device's own `DSK`; what authorises it is the `AIK` signature on the list. It takes effect at once. All devices get a notice, contacts see only a grey "changed a device" line, and the safety number stays. The code restores identity and username, not messages.
 
 **Without the code**, a lost primary cannot be replaced. Linked devices go on working as they are, but nothing can be added or removed, and in the end the user needs a new account. There is no reset by a linked device alone, not even a delayed one: it would let an infected computer take the account while the phone is switched off.
 
@@ -229,6 +236,8 @@ A **reset** replaces everything, not only the account key:
 - new intro, contact and wake tokens; all sessions deleted.
 
 `POST /v2/account/reset` carries `CompSign(AIK_old, "quietly/2 identity-reset", user_id || u16 aik_alg || AIK_old_pub || AIK_new_pub || H(new list))`, the new list, record and manifest. The server applies it as compare-and-swap on the old key's fingerprint and the list version, and from then on refuses anything signed with the old key. It keeps all reset statements and returns them with the identity, so that anyone can follow the chain.
+
+A device that does not hold `AIK` yet, such as a new phone after a theft, first does steps 1 and 2 of §3.5 with the old code.
 
 A contact's client, when it switches to the new key (§3.8), deletes every session, skipped key and token kept under the old one, whatever the device id. A linked device that sees an unexpected new `AIK` for its own account stops, warns and keeps its data.
 
