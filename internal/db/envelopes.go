@@ -50,6 +50,14 @@ type Envelope struct {
 	ExpiresAt time.Time
 }
 
+// Wake is how storing a message moves the wake state of its device.
+type Wake struct {
+	// At is when the device is woken unless it has the message by then.
+	At time.Time
+	// IntroPause is the time between two wakes for messages of strangers.
+	IntroPause time.Duration
+}
+
 // IntroAccepted returns the id and time of an accepted first-contact message
 // with this hash, or ErrNotFound.
 func (s *Store) IntroAccepted(ctx context.Context, userID string, deviceID uint16, hash []byte, now time.Time) (id string, ts time.Time, err error) {
@@ -68,7 +76,7 @@ func introAccepted(ctx context.Context, q querier, userID string, deviceID uint1
 // device. For a message with the intro token, hash is its SHA-256 and remember
 // says how long a repeat gets the answer of the first; e then takes over the
 // id and time of that first one and stored is false.
-func (s *Store) Enqueue(ctx context.Context, e *Envelope, limit int, hash []byte, remember time.Time) (stored bool, err error) {
+func (s *Store) Enqueue(ctx context.Context, e *Envelope, limit int, w Wake, hash []byte, remember time.Time) (stored bool, err error) {
 	full := false
 	err = s.inTx(ctx, func(tx pgx.Tx) error {
 		// The lock makes counting and inserting one step.
@@ -88,11 +96,11 @@ func (s *Store) Enqueue(ctx context.Context, e *Envelope, limit int, hash []byte
 				return err
 			}
 		}
-		var n int
+		var n, loud int
 		if err := tx.QueryRow(ctx, `
-			SELECT count(*) FROM envelopes
+			SELECT count(*), count(*) FILTER (WHERE NOT quiet) FROM envelopes
 			WHERE user_id = $1 AND device_id = $2 AND intro = $3 AND expires_at > $4`,
-			e.UserID, e.DeviceID, e.Intro, e.ServerTS).Scan(&n); err != nil {
+			e.UserID, e.DeviceID, e.Intro, e.ServerTS).Scan(&n, &loud); err != nil {
 			return err
 		}
 		if n >= limit {
@@ -114,6 +122,9 @@ func (s *Store) Enqueue(ctx context.Context, e *Envelope, limit int, hash []byte
 			return err
 		}
 		stored = true
+		if err := planWake(ctx, tx, e, loud, w); err != nil {
+			return err
+		}
 		if !e.Intro {
 			return nil
 		}
@@ -132,6 +143,26 @@ func (s *Store) Enqueue(ctx context.Context, e *Envelope, limit int, hash []byte
 		return false, ErrQueueFull
 	}
 	return stored, nil
+}
+
+// planWake notes in the row of the device that a message wants to wake it
+// (§14.3), so that a restart does not forget it. waiting is how many messages
+// of this kind already wait and are not quiet.
+func planWake(ctx context.Context, tx pgx.Tx, e *Envelope, waiting int, w Wake) (err error) {
+	switch {
+	case e.Quiet:
+	case e.Intro:
+		_, err = tx.Exec(ctx, `
+			UPDATE account_devices SET intro_wake_next = COALESCE(intro_wake_next, $3)
+			WHERE user_id = $1 AND device_id = $2 AND (intro_wake_last IS NULL OR intro_wake_last <= $4)`,
+			e.UserID, e.DeviceID, w.At, e.ServerTS.Add(-w.IntroPause))
+	case waiting == 0:
+		// Everything before this was fetched and acknowledged.
+		_, err = tx.Exec(ctx, `
+			UPDATE account_devices SET wake_next = $3, wake_count = 0 WHERE user_id = $1 AND device_id = $2`,
+			e.UserID, e.DeviceID, w.At)
+	}
+	return err
 }
 
 // Gap counts messages that were refused because a queue was full.

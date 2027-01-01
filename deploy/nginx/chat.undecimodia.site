@@ -26,8 +26,27 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/chat.undecimodia.site/privkey.pem;
     # The clients speak TLS 1.3 only.
     ssl_protocols TLSv1.3;
+    # Key exchange that also holds against a later quantum computer. OpenSSL 3.5
+    # and newer offer it by themselves; check with
+    #   openssl s_client -connect chat.undecimodia.site:443 -groups X25519MLKEM768
+    # If that fails, nginx needs a newer OpenSSL. Once it has one, this line
+    # makes it the first choice:
+    # ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;
 
     client_max_body_size 1m;
+
+    # A locked phone waits here. The server pings every 4 minutes and gives up
+    # after 15, so nginx must not be the first to lose patience.
+    location = /v2/wake {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $quietly_connection;
+        proxy_read_timeout 20m;
+        proxy_send_timeout 20m;
+    }
 
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -35,7 +54,7 @@ server {
         proxy_set_header Host $host;
         # Overwrite, never append: the server rate-limits by this address.
         proxy_set_header X-Forwarded-For $remote_addr;
-        # WebSocket (/v1/ws).
+        # WebSocket (/v2/ws).
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $quietly_connection;
         # Longer than the server's 90 s WebSocket idle timeout.

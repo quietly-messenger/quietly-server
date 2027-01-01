@@ -54,6 +54,7 @@ func notFound(err error) error {
 const (
 	settingMode      = "registration_mode"
 	settingPowSecret = "pow_secret"
+	settingPushKey   = "push_key"
 )
 
 func (s *Store) setting(ctx context.Context, name string) ([]byte, error) {
@@ -99,6 +100,12 @@ func (s *Store) SetRegistrationMode(ctx context.Context, mode string) error {
 // candidate as the secret if there is none yet.
 func (s *Store) PowSecret(ctx context.Context, candidate []byte) ([]byte, error) {
 	return s.settingOnce(ctx, settingPowSecret, candidate)
+}
+
+// PushKey returns the key that identifies this server to push providers,
+// storing candidate as the key if there is none yet.
+func (s *Store) PushKey(ctx context.Context, candidate []byte) ([]byte, error) {
+	return s.settingOnce(ctx, settingPushKey, candidate)
 }
 
 // SpendChallenge records a challenge as used and reports whether it was fresh.

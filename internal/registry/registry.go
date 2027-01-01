@@ -68,7 +68,7 @@ type Config struct {
 	UsernameHold time.Duration
 }
 
-// Events tells the live connections about changes of an account.
+// Events tells the connections of devices about changes of an account.
 type Events interface {
 	// DevicesRemoved is called after devices left the signed list.
 	DevicesRemoved(userID string, devices []uint16)

@@ -1,0 +1,377 @@
+// Package wake tells a locked phone that something arrived, and nothing else
+// (api/v2/PROTOCOL.md §14.3, §14.4).
+//
+// The row of the device decides when it is woken: a first wake for a message,
+// then only reminders until everything was acknowledged. Storing a message
+// writes there when a wake is due at the latest, so neither a restart nor a
+// full queue in here loses one. What this package holds in memory only makes
+// it faster.
+package wake
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/quietly-messenger/quietly-server/internal/db"
+	"github.com/quietly-messenger/quietly-server/internal/quota"
+	"github.com/quietly-messenger/quietly-server/internal/webpush"
+	"github.com/quietly-messenger/quietly-server/internal/wire"
+)
+
+const (
+	// Grace is how long a connected device has to acknowledge a message before
+	// it is woken all the same: its connection may be dead without anybody
+	// having noticed.
+	Grace = 30 * time.Second
+	// IntroPause is the time between two wakes for strangers' messages.
+	IntroPause = time.Hour
+
+	tokenSize = 32
+
+	scanLimit = 1000
+
+	queueSize   = 4096
+	workers     = 4
+	pushWorkers = 16
+	pushTimeout = 15 * time.Second
+
+	// dropAfter is how many pushes in a row may fail before the endpoint is
+	// forgotten and the app has to register one again.
+	dropAfter = 10
+	// activationsPerHour bounds the requests that a device can make the server
+	// send to an address of its choice.
+	activationsPerHour = 10
+)
+
+// reminders are the times between the first wake and the reminders: 15 minutes,
+// one hour and six hours after it.
+var reminders = []time.Duration{15 * time.Minute, 45 * time.Minute, 5 * time.Hour}
+
+// retries are the pauses before a push is tried again. Later the reminders
+// take over.
+var retries = []time.Duration{10 * time.Second, time.Minute}
+
+// message is all that a phone is ever told.
+type message struct {
+	Type  string     `json:"type"`
+	Value wire.Bytes `json:"value,omitempty"` // activation
+}
+
+// Service sends wakes.
+type Service struct {
+	store     *db.Store
+	sender    *webpush.Sender
+	insecure  bool
+	scanEvery time.Duration
+	sockets   *sockets
+	jobs      chan job
+	pushes    chan push
+	starts    *quota.Counter // activations per device
+	now       func() time.Time
+}
+
+type job struct {
+	device db.DeviceKey
+	// arrived is set if a message has just come in, and not if a wake is due.
+	arrived bool
+}
+
+type push struct {
+	device db.DeviceKey
+	// activation is sent instead of a wake, to this subscription.
+	activation *webpush.Target
+	body       []byte
+	try        int
+}
+
+// Options are the parameters of the wake socket, and whether push endpoints may
+// be local.
+type Options struct {
+	Ping, Idle       time.Duration
+	Scan             time.Duration // how often to look for what is due
+	AllowInsecureDev bool
+}
+
+// New returns a Service. Nothing is sent before Run.
+func New(store *db.Store, sender *webpush.Sender, opts Options) *Service {
+	s := &Service{
+		store: store, sender: sender, insecure: opts.AllowInsecureDev, scanEvery: opts.Scan,
+		jobs: make(chan job, queueSize), pushes: make(chan push, queueSize),
+		starts: quota.NewCounter(time.Hour), now: time.Now,
+	}
+	s.sockets = newSockets(opts.Ping, opts.Idle, func(k db.DeviceKey) {
+		ctx, cancel := context.WithTimeout(context.Background(), pushTimeout)
+		defer cancel()
+		if err := s.store.WakeConfirmed(ctx, k); err != nil {
+			slog.Warn("note a confirmed wake", "error", err)
+		}
+	})
+	return s
+}
+
+// Arrived is called for a message that is not quiet and that no connection has
+// taken. It does not block.
+func (s *Service) Arrived(userID string, deviceID uint16) {
+	select {
+	case s.jobs <- job{db.DeviceKey{UserID: userID, DeviceID: deviceID}, true}:
+	default: // the next scan finds it
+	}
+}
+
+// Run works until ctx ends.
+func (s *Service) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() { work(ctx, s.jobs, s.handle) })
+	}
+	for range pushWorkers {
+		wg.Go(func() { work(ctx, s.pushes, s.push) })
+	}
+	t := time.NewTicker(s.scanEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		case <-t.C:
+			s.scan(ctx)
+		}
+	}
+}
+
+func work[T any](ctx context.Context, in <-chan T, fn func(context.Context, T)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case v := <-in:
+			fn(ctx, v)
+		}
+	}
+}
+
+// scan handles what is due.
+func (s *Service) scan(ctx context.Context) {
+	due, err := s.store.DueWakes(ctx, s.now(), scanLimit)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("look for due wakes", "error", err)
+		}
+		return
+	}
+	for _, k := range due {
+		s.handle(ctx, job{device: k})
+	}
+}
+
+// handle decides whether the device is woken now.
+func (s *Service) handle(ctx context.Context, j job) {
+	fire := false
+	now := s.now()
+	err := s.store.UpdateWake(ctx, j.device, now, func(w *db.WakeState) { fire = advance(w, now, j.arrived) })
+	if err != nil {
+		if !errors.Is(err, db.ErrNotFound) && ctx.Err() == nil {
+			slog.Warn("wake a device", "error", err)
+		}
+		return
+	}
+	if !fire || s.sockets.wake(j.device) {
+		return
+	}
+	s.enqueue(push{device: j.device})
+}
+
+// advance moves the wake state and reports whether the device is woken now.
+func advance(w *db.WakeState, now time.Time, arrived bool) bool {
+	fire := false
+	if w.Next != nil && (!w.Next.After(now) || arrived && w.Count == 0) {
+		w.Next = nil
+		if w.ContactWaiting {
+			fire = true
+			if w.Count < len(reminders) {
+				next := now.Add(reminders[w.Count])
+				w.Next = &next
+			}
+			w.Count++
+		}
+	}
+	if w.IntroNext != nil && (arrived || !w.IntroNext.After(now)) {
+		w.IntroNext = nil
+		if w.IntroWaiting {
+			fire = true
+			w.IntroLast = &now
+		}
+	}
+	w.Pending = w.Pending || fire
+	return fire
+}
+
+func (s *Service) enqueue(p push) {
+	select {
+	case s.pushes <- p:
+	default:
+		slog.Warn("too many pushes at once; the next reminder replaces this one")
+	}
+}
+
+// push sends one push message and looks after the endpoint.
+func (s *Service) push(ctx context.Context, p push) {
+	ctx, cancel := context.WithTimeout(ctx, pushTimeout)
+	defer cancel()
+	if p.activation != nil {
+		if err := s.sender.Send(ctx, p.activation, p.body); err != nil {
+			slog.Debug("push activation failed", "error", err)
+			s.retry(p)
+		}
+		return
+	}
+	sub, err := s.store.PushSubscription(ctx, p.device)
+	if err != nil || !sub.Active {
+		if err != nil && !errors.Is(err, db.ErrNotFound) && ctx.Err() == nil {
+			slog.Warn("read a push subscription", "error", err)
+		}
+		return // the wake socket gets it when it comes back
+	}
+	if p.try > 0 {
+		// The phone may have caught up in the meantime.
+		if pending, err := s.store.WakePending(ctx, p.device, s.now()); err != nil || !pending {
+			return
+		}
+	}
+	err = s.sender.Send(ctx, &webpush.Target{Endpoint: sub.Endpoint, P256DH: sub.P256DH, Auth: sub.Auth}, wakeBody)
+	drop := dropAfter
+	if errors.Is(err, webpush.ErrGone) {
+		drop = 1
+	}
+	if err != nil {
+		slog.Debug("push failed", "error", err)
+	}
+	// The timeout of the request must not keep the result from being noted.
+	note, cancelNote := context.WithTimeout(context.WithoutCancel(ctx), pushTimeout)
+	defer cancelNote()
+	if dbErr := s.store.PushResult(note, p.device, sub.Endpoint, err == nil, drop); dbErr != nil {
+		slog.Warn("note the result of a push", "error", dbErr)
+	}
+	if err == nil {
+		if dbErr := s.store.WakeConfirmed(note, p.device); dbErr != nil {
+			slog.Warn("note the result of a push", "error", dbErr)
+		}
+	} else if drop > 1 {
+		s.retry(p)
+	}
+}
+
+func (s *Service) retry(p push) {
+	if p.try < len(retries) {
+		wait := retries[p.try]
+		p.try++
+		time.AfterFunc(wait, func() { s.enqueue(p) })
+	}
+}
+
+var wakeBody = mustJSON(message{Type: "wake"})
+
+func mustJSON(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// PutWake serves PUT /v2/devices/self/wake.
+func (s *Service) PutWake(ctx context.Context, k db.DeviceKey, hash []byte) error {
+	if len(hash) == 0 {
+		hash = nil
+	} else if len(hash) != sha256.Size {
+		return wire.Errorf(wire.CodeInvalidPayload, "hash must be %d bytes", sha256.Size)
+	}
+	changed, err := s.store.PutWakeHash(ctx, k, hash)
+	if errors.Is(err, db.ErrConflict) {
+		return wire.Errorf(wire.CodeConflict, "this token is taken; choose a random one")
+	}
+	if changed {
+		s.sockets.drop(k)
+	}
+	return err
+}
+
+// PutPush serves PUT /v2/devices/self/push and reports whether the
+// subscription is in use. Without an endpoint it removes the subscription.
+// Otherwise it sends a one-time value to the endpoint, and the subscription is
+// used once the app has returned it (§14.4).
+func (s *Service) PutPush(ctx context.Context, k db.DeviceKey, in *wire.PutPush) (active bool, err error) {
+	if in.Endpoint == nil {
+		return false, gone(s.store.PutPush(ctx, k, nil))
+	}
+	t := &webpush.Target{Endpoint: *in.Endpoint, P256DH: in.P256DH, Auth: in.Auth}
+	if err := t.Check(s.insecure); err != nil {
+		return false, wire.Errorf(wire.CodeInvalidPayload, "%v", err)
+	}
+	cur, err := s.store.PushSubscription(ctx, k)
+	if err != nil && !errors.Is(err, db.ErrNotFound) {
+		return false, err
+	}
+	if cur != nil && cur.Endpoint == t.Endpoint && string(cur.P256DH) == string(t.P256DH) &&
+		subtle.ConstantTimeCompare(cur.Auth, t.Auth) == 1 {
+		if cur.Active {
+			return true, nil
+		}
+		if len(in.Activation) > 0 {
+			hash := sha256.Sum256(in.Activation)
+			ok, err := s.store.ActivatePush(ctx, k, t.Endpoint, hash[:])
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				return false, wire.Errorf(wire.CodeConflict, "this activation value is not the last one that was sent")
+			}
+			// Whoever has push holds no socket. One that is left over would
+			// swallow wakes until it times out.
+			s.sockets.drop(k)
+			return true, nil
+		}
+	} else if len(in.Activation) > 0 {
+		return false, wire.Errorf(wire.CodeConflict, "this activation value belongs to another subscription")
+	}
+	if !s.starts.Take(s.now(), 1, quota.Charge{Key: k.String(), Limit: activationsPerHour}) {
+		return false, wire.RateLimited(time.Hour/activationsPerHour, "too many push registrations")
+	}
+	value := make([]byte, tokenSize)
+	_, _ = rand.Read(value) // never fails (crypto/rand)
+	hash := sha256.Sum256(value)
+	err = gone(s.store.PutPush(ctx, k, &db.Push{Endpoint: t.Endpoint, P256DH: t.P256DH, Auth: t.Auth, Challenge: hash[:]}))
+	if err != nil {
+		return false, err
+	}
+	s.enqueue(push{device: k, activation: t, body: mustJSON(message{Type: "activate", Value: value})})
+	return false, nil
+}
+
+// gone turns a missing row into the error for a device that was removed after
+// its request was authenticated.
+func gone(err error) error {
+	if errors.Is(err, db.ErrNotFound) {
+		return wire.Errorf(wire.CodeDeviceRevoked, "device is not in the current list")
+	}
+	return err
+}
+
+// PushKey is the server's key for Web Push, for GET /v2/server.
+func (s *Service) PushKey() []byte { return s.sender.PublicKey() }
+
+// Drop closes the wake socket of a device that was removed.
+func (s *Service) Drop(userID string, deviceID uint16) {
+	s.sockets.drop(db.DeviceKey{UserID: userID, DeviceID: deviceID})
+}
+
+// Close ends all wake sockets.
+func (s *Service) Close() { s.sockets.close() }
