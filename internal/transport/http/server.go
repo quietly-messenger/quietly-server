@@ -112,7 +112,7 @@ func (s *Server) powParams(w http.ResponseWriter, r *http.Request) {
 // clientIP, which only trusts X-Forwarded-For from configured proxies.
 func (s *Server) rateLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.ipLimiter.Allow("ip:" + s.clientIP(r)) {
+		if !s.ipLimiter.Allow("ip:" + s.rateKey(r)) {
 			w.Header().Set("Retry-After", "60")
 			api.WriteError(w, api.Errorf(api.CodeRateLimited, "rate limited"))
 			return
@@ -129,6 +129,12 @@ func (s *Server) rateLimit(next http.Handler) http.Handler {
 // peer, the chain is walked from the right, skipping trusted hops, and the
 // first untrusted address wins — entries further left are attacker-supplied
 // whenever the proxy appends to, rather than overwrites, the header.
+// rateKey is the per-address rate-limit key: the client address from
+// clientIP, with IPv6 aggregated to its /64 (audit M6).
+func (s *Server) rateKey(r *http.Request) string {
+	return ratelimit.AddressKey(s.clientIP(r))
+}
+
 func (s *Server) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -215,13 +221,15 @@ func (s *Server) revokeDevice(w http.ResponseWriter, r *http.Request) {
 		api.WriteError(w, err)
 		return
 	}
+	// Drop the revoked device's live socket too (audit L3).
+	s.hub.Disconnect(dev.UserID, deviceID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) lookupUser(w http.ResponseWriter, r *http.Request) {
 	// §12.6 is the entry point of the username-sweep enumeration path; meter
 	// it per address like the bundle fetch it nearly always precedes (F-34).
-	if !s.bundleLimiter.Allow("lookup:" + s.clientIP(r)) {
+	if !s.bundleLimiter.Allow("lookup:" + s.rateKey(r)) {
 		w.Header().Set("Retry-After", "3600")
 		api.WriteError(w, api.Errorf(api.CodeRateLimited, "user lookup limit reached"))
 		return
@@ -235,7 +243,7 @@ func (s *Server) lookupUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) preKeyBundle(w http.ResponseWriter, r *http.Request) {
-	if !s.bundleLimiter.Allow("bundle:" + s.clientIP(r)) {
+	if !s.bundleLimiter.Allow("bundle:" + s.rateKey(r)) {
 		w.Header().Set("Retry-After", "3600")
 		api.WriteError(w, api.Errorf(api.CodeRateLimited, "bundle fetch limit reached"))
 		return
@@ -268,7 +276,7 @@ func (s *Server) deliveryToken(w http.ResponseWriter, r *http.Request) {
 	// §12.8 hands a spam credential to any caller; meter it per address too
 	// (F-34). A §12.13 delivery_rejected retry needs at most one refetch, well
 	// inside the hourly budget.
-	if !s.bundleLimiter.Allow("token:" + s.clientIP(r)) {
+	if !s.bundleLimiter.Allow("token:" + s.rateKey(r)) {
 		w.Header().Set("Retry-After", "3600")
 		api.WriteError(w, api.Errorf(api.CodeRateLimited, "delivery token limit reached"))
 		return

@@ -4,6 +4,7 @@
 package trust
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -76,9 +77,36 @@ func (ca *CA) IsRevoked(domain string) bool {
 	return ca.revoked[domain]
 }
 
+// IsKeyRevoked reports whether a certificate for domain carrying publicKey
+// must be refused: the domain is revoked, unknown, or publicKey is not the key
+// of the certificate currently issued for it (audit M3). Re-issuing a domain
+// therefore retires every earlier key at once, and clearing a revocation by
+// re-issue never re-validates a compromised key.
+func (ca *CA) IsKeyRevoked(domain string, publicKey []byte) bool {
+	ca.mu.Lock()
+	defer ca.mu.Unlock()
+	if ca.revoked[domain] {
+		return true
+	}
+	cur, ok := ca.certs[domain]
+	return !ok || !bytes.Equal(cur.PublicKey, publicKey)
+}
+
 // VerifyDelivery verifies an S2S delivery request against this CA.
 func (ca *CA) VerifyDelivery(d federation.DeliveryRequest, replay func(domain, nonce string) bool, now time.Time) bool {
-	return federation.VerifyDelivery(ca.tsPub, ca.IsRevoked, replay, now, d)
+	return federation.VerifyDelivery(ca.tsPub, ca.IsKeyRevoked, replay, now, d)
+}
+
+// Keys returns the public key currently certified for every issued domain.
+// Gateways use it to refuse certificates for superseded keys (audit M3).
+func (ca *CA) Keys() map[string]federation.Bytes {
+	ca.mu.Lock()
+	defer ca.mu.Unlock()
+	out := make(map[string]federation.Bytes, len(ca.certs))
+	for d, c := range ca.certs {
+		out[d] = append(federation.Bytes(nil), c.PublicKey...)
+	}
+	return out
 }
 
 // Certs returns a snapshot of issued certificates with their revocation state.

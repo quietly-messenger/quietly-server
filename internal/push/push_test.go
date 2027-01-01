@@ -85,3 +85,26 @@ func TestQueuedWakeIsProcessed(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// TestValidateEndpointRejectsEmbeddedAndReservedRanges is the regression test
+// for audit L2.
+func TestValidateEndpointRejectsEmbeddedAndReservedRanges(t *testing.T) {
+	for _, host := range []string{
+		"[64:ff9b::a9fe:a9fe]", // NAT64 -> 169.254.169.254
+		"[64:ff9b::7f00:1]",    // NAT64 -> 127.0.0.1
+		"[2002:a9fe:a9fe::1]",  // 6to4 embedding 169.254.169.254
+		"[2001::1]",            // Teredo
+		"[fec0::1]",            // site-local
+		"0.1.2.3",
+		"198.18.0.1",
+		"240.0.0.1",
+		"255.255.255.255",
+	} {
+		if err := ValidateEndpoint("https://" + host + "/push"); err == nil {
+			t.Errorf("endpoint host %s accepted", host)
+		}
+	}
+	if err := ValidateEndpoint("https://[2606:4700::1111]/push"); err != nil {
+		t.Errorf("public IPv6 endpoint rejected: %v", err)
+	}
+}

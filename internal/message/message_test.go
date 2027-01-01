@@ -256,3 +256,66 @@ func errCode(t *testing.T, err error) api.ErrorCode {
 	t.Fatalf("non-API error: %v", err)
 	return ""
 }
+
+// TestSubmitMetersPerRecipient is the regression test for audit M5 (§6.1): a
+// token holder rotating source addresses is still bounded per recipient
+// device, and a recipient's queue cannot grow past MaxQueuedPerDevice.
+func TestSubmitMetersPerRecipient(t *testing.T) {
+	store := memory.New()
+	limits := testutil.Limits()
+	limits.RecipientMessagesPerMinute = 3
+	limits.MaxQueuedPerDevice = 1000
+	alice := testutil.NewAccount(t, store, limits, "alice")
+	bob := testutil.NewAccount(t, store, limits, "bob")
+	svc := message.New(store, limits)
+	ctx := context.Background()
+	submit := func(f *testutil.Fixture) error {
+		_, err := svc.Submit(ctx, api.MessageSubmit{
+			V:         api.Version,
+			Recipient: api.Recipient{UserID: f.UserID, DeviceID: f.DeviceID},
+			Sealed:    make([]byte, 16),
+		}, f.Token, time.Now())
+		return err
+	}
+	for i := 0; i < 3; i++ {
+		if err := submit(alice); err != nil {
+			t.Fatalf("submit %d: %v", i, err)
+		}
+	}
+	if code := errCode(t, submit(alice)); code != api.CodeRateLimited {
+		t.Fatalf("4th message to one recipient: code=%q, want rate_limited", code)
+	}
+	// Another recipient has its own budget.
+	if err := submit(bob); err != nil {
+		t.Fatalf("other recipient throttled: %v", err)
+	}
+}
+
+func TestSubmitRespectsQueueCap(t *testing.T) {
+	store := memory.New()
+	limits := testutil.Limits()
+	limits.MaxQueuedPerDevice = 2
+	alice := testutil.NewAccount(t, store, limits, "alice")
+	svc := message.New(store, limits)
+	ctx := context.Background()
+	var last error
+	for i := 0; i < 3; i++ {
+		_, last = svc.Submit(ctx, api.MessageSubmit{
+			V:         api.Version,
+			Recipient: api.Recipient{UserID: alice.UserID, DeviceID: alice.DeviceID},
+			Sealed:    make([]byte, 16),
+		}, alice.Token, time.Now())
+	}
+	if code := errCode(t, last); code != api.CodeRateLimited {
+		t.Fatalf("message past the queue cap: code=%q, want rate_limited", code)
+	}
+	// A wrong token still gets the uniform delivery_rejected, never rate_limited.
+	_, err := svc.Submit(ctx, api.MessageSubmit{
+		V:         api.Version,
+		Recipient: api.Recipient{UserID: alice.UserID, DeviceID: alice.DeviceID},
+		Sealed:    make([]byte, 16),
+	}, []byte("wrong"), time.Now())
+	if code := errCode(t, err); code != api.CodeDeliveryRejected {
+		t.Fatalf("wrong token on a full queue: code=%q, want delivery_rejected", code)
+	}
+}

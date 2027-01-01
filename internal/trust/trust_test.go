@@ -170,3 +170,42 @@ func TestCALoadMissingFileIsFresh(t *testing.T) {
 		t.Fatalf("missing state file must be a fresh start: %v", err)
 	}
 }
+
+// TestReissueRetiresThePreviousKey is the regression test for audit M3:
+// revoking a domain and re-issuing it with a new key must not re-validate the
+// old (possibly compromised) certificate, which is still before its not_after.
+func TestReissueRetiresThePreviousKey(t *testing.T) {
+	ts, _ := cryptocore.GenerateIdentityKeyPair()
+	oldKey, _ := cryptocore.GenerateIdentityKeyPair()
+	newKey, _ := cryptocore.GenerateIdentityKeyPair()
+	ca := trust.New(ts.PrivateKey, ts.PublicKey, 0)
+	now := time.Now()
+
+	oldCert, err := ca.Issue("b.example", oldKey.PublicKey, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca.Revoke("b.example")
+	if _, err := ca.Issue("b.example", newKey.PublicKey, now); err != nil {
+		t.Fatal(err)
+	}
+	if !ca.IsKeyRevoked("b.example", oldCert.PublicKey) {
+		t.Fatal("old key is valid again after re-issue")
+	}
+	if ca.IsKeyRevoked("b.example", newKey.PublicKey) {
+		t.Fatal("freshly issued key reported revoked")
+	}
+	if !ca.IsKeyRevoked("unknown.example", newKey.PublicKey) {
+		t.Fatal("key for a domain the CA never issued accepted")
+	}
+	req := federation.SignedRequest{Version: federation.Version, Domain: "b.example", Timestamp: now.UnixMilli(), Nonce: "n", Sealed: []byte("s")}
+	if err := req.Sign(oldKey.PrivateKey); err != nil {
+		t.Fatal(err)
+	}
+	if ca.VerifyDelivery(federation.DeliveryRequest{Cert: oldCert, Request: req}, nil, now) {
+		t.Fatal("delivery under the superseded key accepted")
+	}
+	if got := ca.Keys()["b.example"]; string(got) != string(newKey.PublicKey) {
+		t.Fatal("Keys() does not publish the current key")
+	}
+}

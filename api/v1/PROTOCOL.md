@@ -7,6 +7,7 @@
 | Date | Change |
 |---|---|
 | 2026-07-29 | Initial draft |
+| 2027-01-01 | Security audit fixes: responders MUST refuse an initial message whose initiator keys differ from the claimed sender's registered keys, and the rationale of §10.4 is corrected; initial-message replay cache (§8.3); one-time prekeys retained for the idempotency window (§7.2.1, §8.4); nonces recorded only after signature verification, scoped per device (§5.3); per-recipient metering and queue cap on submission (§6.1, §12.13, §15); per-/64 metering of IPv6 sources (§15) |
 | 2026-07-29 | Security review fixes: XChaCha20-Poly1305 with random nonce and hedged ephemeral keys for sealed sender (§10.1); AD folded into the X3DH KDF (§8.1); honest statement of what the identity binding does and does not prove (§2); delivery-token fetch split from bundle fetch (§12.8); one-time prekey exhaustion mitigations (§7.2, §15); `device_id` widened to u16 (§1); recipient-state errors collapsed into `delivery_rejected` (§12.13) |
 
 This document specifies every byte that crosses the network between a Quietly client and a Quietly home server. It is the single normative source for both `quietly-server` and `quietly-client`. Where an implementation disagrees with this document, this document is right.
@@ -243,6 +244,8 @@ The server MUST reject when, each with its own error code:
 
 The nonce cache holds entries for `auth_skew_ms × 2`, which bounds it: a nonce older than the skew window is already rejected by the timestamp check.
 
+The nonce MUST be exactly 22 base64url characters (16 bytes); anything else is `signature_missing`. The server MUST record a nonce only **after** the signature verifies, and MUST scope it to the signing device (`user_id.device_id`). A cache that records nonces before authentication lets any anonymous client fill it with junk and rotate genuine nonces out, re-opening the replay window for a captured request; with the rule above only a device's own authentic requests occupy its entries. (The `nonce_replayed` check therefore runs after `signature_invalid` in practice; the codes are unchanged.)
+
 ### 5.4 Which endpoints are authenticated
 
 | Endpoint | Authentication |
@@ -275,7 +278,9 @@ A token authorizes *sending to* a device. It is not a secret that protects conte
 
 ### 6.1 Anti-abuse consequences
 
-The server cannot rate-limit by sender, because it does not know the sender. Rate limiting on submission is therefore **per recipient device** and **per source IP**. A recipient being spammed by someone holding its token rotates the token; that is the recovery path, and it costs every legitimate contact one bundle refetch.
+The server cannot rate-limit by sender, because it does not know the sender. Rate limiting on submission is therefore **per recipient device** (`recipient_messages_per_minute`, and a hard `max_queued_per_device` cap on undelivered messages) and **per source address** (§15). Both recipient meters apply only after the token has matched, and report `rate_limited`, so they reveal nothing to a caller that does not hold the token.
+
+Be precise about what the token buys: because §12.8 hands it to any caller who names a `user_id`/`device_id`, it is **effectively public**. It stops blind spraying at guessed `user_id`s and lets a recipient invalidate a leaked copy, but rotation is **not** a spam recovery path — a determined spammer simply refetches. The per-recipient meter and queue cap above are what bound the damage.
 
 This trade is deliberate: sender anonymity from the server is worth a weaker abuse story at a scale of a few users. It MUST be revisited before public registration.
 
@@ -347,6 +352,8 @@ Four mandatory mitigations:
 2. **Per-(target, window) idempotency.** Bundle fetch records no requester. Repeat fetches for the same target device within a fixed `otp_idempotency_window_h` bucket return the **same** one-time prekey rather than consuming another, so a session needs exactly one bundle and retries, reinstalls, and rotations must not cost key material. This bounds the drain to **one OTPK per target per window** regardless of how many distinct clients fetch (two fetches straddling a bucket boundary may consume two).
 
    The cost is a documented forward-secrecy relaxation of the **initial** secret: every session established against the same target inside one window uses the same one-time prekey, so an adversary who later compromises the target's `identity_key_dh` and that window's one-time-prekey private half can reconstruct all of them. Established-session forward secrecy is unaffected, and the exposure is bounded by `spk_rotation_days` like any prekey-based establishment.
+
+   **Responder obligation.** Because several initiators may legitimately use the same one-time prekey, the owning device MUST keep a one-time prekey's private half until `otp_idempotency_window_h` plus one hour after the *end* of the window in which it was first used, not delete it on first successful decryption. Deleting it on first use makes every later first contact in the same window fail: the responder falls back to the three-DH derivation (§8.3), which yields a different `SK`, and the message is dropped. Because a retained one-time prekey no longer prevents replay, the initial-message replay cache of §8.3 is mandatory.
 3. **Low-prekey signalling.** When a device's count falls below `otp_replenish_threshold`, the server pushes a `prekeys_low` frame (§13.2) to that device if connected. Replenishment must not wait for the next app launch.
 4. **Short signed prekey lifetime.** `spk_rotation_days` is 3, bounding the window in which an exhausted device is exposed.
 
@@ -404,11 +411,15 @@ B receives an initial message (§9.2) carrying `IK_A_dh`, `IK_A_sig`, `EK_A`, `s
 
 If `otpk_id` refers to a prekey B has already consumed or never had, B MUST attempt the three-DH derivation. If that also fails to authenticate, the message is dropped.
 
+**Sender check (normative).** Before any key agreement, B MUST compare `IK_A_dh` **and** `IK_A_sig` from the initial message with the keys registered for the device named by `sender_user_id`/`sender_device_id` in the sealed payload (§10.2), and MUST drop the message if either differs (§10.4). The initial message carries no identity-binding signature, so `IK_A_sig` is otherwise entirely unauthenticated. The crypto core enforces this: `quietly_session_respond` takes the expected keys and fails on a mismatch.
+
+**Replay cache (normative).** A server can redeliver an initial message under a new envelope `id`; if it used no one-time prekey, or the one-time prekey is still retained (§7.2.1), it decrypts again and would fork a fresh responder session. B MUST remember `SHA-256(EK_A)` of every initial message it accepted for at least `spk_rotation_days + spk_grace_days` and drop any initial message whose `EK_A` it has seen.
+
 **Responder session store (normative).** A responder MUST keep at most one live session per peer device — keyed on `(sender_user_id, sender_device_id)` — and MUST deduplicate on envelope `id` before establishing anything. Delivery is at-least-once (§11.2), so an initial message whose ack was lost will be redelivered; it must be decrypted against the session that already processed it (which rejects the consumed message key, and the client discards the duplicate silently) rather than by running the responder derivation again. A second responder session for the same peer forks the ratchet and strands everything the first session produces. Establish a fresh session only when none exists for that peer, or when the peer presents a new identity key (§2.0.1).
 
 ### 8.4 Initialization
 
-`SK` becomes the initial root key. The initiator immediately performs a DH ratchet step against `SPK_B_pub` to derive its first sending chain, per §9.1. The one-time prekey is deleted by B on successful decryption.
+`SK` becomes the initial root key. The initiator immediately performs a DH ratchet step against `SPK_B_pub` to derive its first sending chain, per §9.1. B deletes the one-time prekey once its retention period ends (§7.2.1), not on first successful decryption.
 
 ---
 
@@ -595,15 +606,18 @@ The recipient:
 
 There is **no server-issued sender certificate** in v1. The claimed sender in the payload is unverified at that layer; authenticity comes entirely from the inner ratchet.
 
-The reasoning: a forged claim of being Alice fails at step 6, because the attacker cannot produce a message that authenticates under Alice's session. For an initial message, X3DH's `AD` binds Alice's identity keys, so a forgery fails to authenticate there instead.
+For a **normal** message, a forged claim of being Alice fails at step 6, because the attacker cannot produce a message that authenticates under Alice's existing session.
+
+For an **initial** message this reasoning does *not* hold on its own. `AD` binds whatever identity keys the initial message carries — and the attacker chooses them. X3DH proves only that the initiator holds the private half of the `IK_A_dh` it sent; `IK_A_sig` is not proven at all (there is no binding signature in the initial message, §2.0.1). An attacker who knows a recipient's public bundle and delivery token (both available unauthenticated, §12.7–12.8) can therefore seal an initial message that claims `sender_user_id` = Alice, carrying its own `IK_A_dh` and even Alice's real `IK_A_sig`, and both X3DH and the first decryption succeed. The only defence is the comparison below.
 
 Clients MUST therefore:
 
 - Treat the claimed sender as **untrusted** until the inner decryption succeeds
-- Verify that `IK_A_dh` / `IK_A_sig` in an initial message match the registered keys of the claimed sender, and warn on mismatch as an identity change (§2, safety numbers)
+- Resolve the registered `identity_key_dh` / `identity_key_sig` of the claimed sender device (directory, then the TOFU pin store) and **refuse** — not merely warn about — an initial message whose `IK_A_dh` or `IK_A_sig` differs (§8.3). The crypto core enforces this in `quietly_session_respond`
+- If the directory's keys for a pinned contact have changed, surface an identity change (§2, safety numbers) and establish a session only after explicit user consent
 - Never display, notify, or store a message whose inner decryption has not succeeded as being from the claimed sender
 
-The residual risk is nuisance: anyone holding a delivery token can cause undecryptable-message noise attributed to nobody. It cannot produce a message that appears to come from a real contact. Sender certificates are the mitigation if this becomes a problem, and are a candidate for v2.
+With those rules, the residual risk is nuisance: anyone holding a delivery token can cause undecryptable-message noise attributed to nobody, and a malicious *home server* can still substitute directory keys (caught by safety numbers and TOFU). Sender certificates, or a static-static DH term in the sealed layer, would authenticate the sender cryptographically and are a candidate for v2.
 
 ---
 
@@ -772,7 +786,7 @@ Authenticated by that device. Registers a UnifiedPush endpoint for wakeups.
 
 Response `202`: `{ "v": "quietly/1", "id": "01JQ8Z4K7VXN2M9P0T3RWY6C5B", "server_ts": 1785340801234 }`
 
-Errors about the **request**: `payload_too_large`, `rate_limited`, `version_mismatch`, `invalid_payload`.
+Errors about the **request**: `payload_too_large`, `rate_limited`, `version_mismatch`, `invalid_payload`. `rate_limited` also covers the per-recipient meter and the `max_queued_per_device` cap (§6.1); both are evaluated only after the token matched, so a caller without the token never sees them.
 
 Errors about the **recipient**: exactly one code, `delivery_rejected` (403), covering *all* of — token absent, token wrong, token rotated, device unknown, device revoked, account deleted.
 
@@ -915,6 +929,9 @@ Error responses MUST NOT leak whether a username exists beyond what `user_not_fo
 | `spk_rotation_days` | 3 | signed prekey rotation; short to bound §7.2.1 exposure |
 | `spk_grace_days` | 3 | previous signed prekey stays valid |
 | `bundle_fetch_per_hour` | 60 | per source address, applied separately to each unauthenticated first-contact fetch: prekey bundle, username lookup, delivery token (§12.6–12.8); behind a relay, per relay |
+| source address (rate limits) | IPv4 address, or IPv6 /64 | a single subscriber routinely holds a whole IPv6 /64; keying on the full address would give one client 2^64 buckets |
+| `recipient_messages_per_minute` | 60 | `POST /v1/messages` and federated deliveries, per recipient device (§6.1) |
+| `max_queued_per_device` | 2000 | undelivered messages per recipient device; `rate_limited` above (§6.1) |
 | `otp_idempotency_window_h` | 24 | one OTPK per target per fixed window, shared by every fetch in it (§7.2.1, TASK-001 C) |
 | `sealed_nonce_bytes` | 24 | XChaCha20-Poly1305, random per message |
 | `max_skip_per_chain` | 1 000 | client-side ratchet limit |

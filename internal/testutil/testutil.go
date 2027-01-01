@@ -30,6 +30,9 @@ import (
 func Limits() config.Limits {
 	l := config.DefaultLimits()
 	l.PowDifficulty = 4
+	// Bulk-submission tests would trip the per-recipient meter; the meter and
+	// the queue cap have dedicated tests (message_test.go).
+	l.RecipientMessagesPerMinute = 0
 	return l
 }
 

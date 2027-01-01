@@ -48,23 +48,51 @@ func ValidateEndpoint(raw string) error {
 	return nil
 }
 
+// nonPublicPrefixes are special-purpose ranges (IANA IPv4/IPv6 special-purpose
+// registries) that the net.IP predicates below do not cover. Audit L2: the
+// NAT64 and 6to4/Teredo prefixes embed an IPv4 address, so without them an
+// endpoint such as [64:ff9b::a9fe:a9fe] reaches 169.254.169.254 through a
+// NAT64 gateway on IPv6-only hosts.
+var nonPublicPrefixes = func() []*net.IPNet {
+	var out []*net.IPNet
+	for _, c := range []string{
+		"0.0.0.0/8",       // "this network"
+		"100.64.0.0/10",   // CGNAT
+		"192.0.0.0/24",    // IETF protocol assignments
+		"192.0.2.0/24",    // TEST-NET-1
+		"198.18.0.0/15",   // benchmarking
+		"198.51.100.0/24", // TEST-NET-2
+		"203.0.113.0/24",  // TEST-NET-3
+		"240.0.0.0/4",     // reserved, incl. 255.255.255.255
+		"64:ff9b::/96",    // NAT64 well-known prefix
+		"64:ff9b:1::/48",  // NAT64 local-use prefix
+		"100::/64",        // discard-only
+		"2001::/32",       // Teredo (embeds IPv4)
+		"2001:db8::/32",   // documentation
+		"2002::/16",       // 6to4 (embeds IPv4)
+		"fec0::/10",       // deprecated site-local
+	} {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, n)
+	}
+	return out
+}()
+
 // isPublicIP reports whether ip is a global unicast address. It rejects
-// loopback, private, link-local, multicast, unspecified, and CGNAT ranges —
-// including cloud metadata addresses such as 169.254.169.254.
+// loopback, private, link-local, multicast, unspecified, CGNAT and the other
+// special-purpose ranges above — including cloud metadata addresses such as
+// 169.254.169.254, directly or through an IPv4-embedding IPv6 prefix.
 func isPublicIP(ip net.IP) bool {
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() ||
+		ip.IsInterfaceLocalMulticast() {
 		return false
 	}
-	if ip.IsInterfaceLocalMulticast() {
-		return false
-	}
-	if v4 := ip.To4(); v4 != nil {
-		// CGNAT 100.64.0.0/10 and the 192.0.0.0/24 protocol range.
-		if v4[0] == 100 && v4[1]&0xc0 == 64 {
-			return false
-		}
-		if v4[0] == 192 && v4[1] == 0 && v4[2] == 0 {
+	for _, n := range nonPublicPrefixes {
+		if n.Contains(ip) {
 			return false
 		}
 	}

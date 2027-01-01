@@ -103,3 +103,23 @@ func TestEvictionIsLRU(t *testing.T) {
 		t.Fatal("least recently used key was not evicted (bucket did not reset)")
 	}
 }
+
+func TestAddressKeyAggregatesIPv6(t *testing.T) {
+	a := AddressKey("2001:db8:1:2:aaaa::1")
+	b := AddressKey("2001:db8:1:2:ffff:ffff:ffff:ffff")
+	if a != b || a != "2001:db8:1:2::/64" {
+		t.Fatalf("same /64 got different keys: %q vs %q", a, b)
+	}
+	if AddressKey("2001:db8:1:3::1") == a {
+		t.Fatal("different /64 got the same key")
+	}
+	if got := AddressKey("203.0.113.9"); got != "203.0.113.9" {
+		t.Fatalf("IPv4 key = %q", got)
+	}
+	if got := AddressKey("::ffff:203.0.113.9"); got != "203.0.113.9" {
+		t.Fatalf("IPv4-mapped key = %q", got)
+	}
+	if got := AddressKey("not-an-ip"); got != "not-an-ip" {
+		t.Fatalf("non-IP key = %q", got)
+	}
+}

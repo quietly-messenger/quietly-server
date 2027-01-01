@@ -6,6 +6,7 @@ package ratelimit
 
 import (
 	"container/list"
+	"net"
 	"sync"
 	"time"
 )
@@ -79,4 +80,22 @@ func (l *Limiter) Allow(key string) bool {
 	}
 	e.tokens--
 	return true
+}
+
+// AddressKey returns the rate-limit key for a client address. IPv4 addresses
+// (including IPv4-mapped IPv6) are keyed as-is; IPv6 addresses are aggregated
+// to their /64, because a single subscriber is routinely assigned a whole /64
+// (or more) and can source requests from 2^64 distinct addresses. Keying on the
+// full IPv6 address handed such a client a fresh bucket per request and, past
+// the LRU cap, flushed everyone else's buckets (audit M6). Anything that does
+// not parse as an IP is returned unchanged.
+func AddressKey(addr string) string {
+	ip := net.ParseIP(addr)
+	if ip == nil {
+		return addr
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
