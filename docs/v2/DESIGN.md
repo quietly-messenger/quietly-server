@@ -138,7 +138,7 @@ Two reviewers who had not written the draft went through it separately, one for 
 | A removed device could sign itself back in | §3.3, §3.5: account key only on the primary |
 | The phone's "10 guesses in hardware" would in practice be counted in software | `CLIENT_SECURITY.md` §3.2: ten single-use keys, no claim before a test |
 | A server could order clients to erase themselves | §3.7 |
-| Found while implementing: a forged first message with the same generation could replace a confirmed session. Fixing only that left dead ends and lost messages. | §5.5 to §5.7 rewritten, modelled, and checked by another reviewer |
+| Found while implementing: a forged first message with the same generation could replace a confirmed session. Fixing only that left dead ends and lost messages. | §5.5 to §5.7 rewritten and modelled. Another reviewer checked the first rewrite; the final text was checked by its author and the model only. |
 | An identity reset left the thief's copied device keys working | §3.6: a reset replaces everything |
 | The linking digits could be matched by trying, and the contact list left the phone before they were compared | §12.1: commit and reveal, two steps |
 | The clean-up after a duress erase could destroy a healthy account | `CLIENT_SECURITY.md` §4.2 |
