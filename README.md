@@ -46,7 +46,7 @@ Federation (trust service + gateway) ships as an experimental first cut, inbound
 
 ### Prerequisites
 
-- Go 1.26.5
+- Go 1.26.12
 - Docker and Docker Compose
 - `golang-migrate` CLI, installed as `migrate`:
   ```bash
