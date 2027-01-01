@@ -90,7 +90,10 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]any{"v": "quietly/1", "public_key": federation.Bytes(pub)})
 	})
 	r.Get("/servers", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"v": "quietly/1", "servers": ca.Certs()})
+		// "servers" maps domain -> revoked; "keys" maps domain -> the public key
+		// currently certified for it, so gateways can refuse superseded keys
+		// (audit M3).
+		writeJSON(w, http.StatusOK, map[string]any{"v": "quietly/1", "servers": ca.Certs(), "keys": ca.Keys()})
 	})
 	r.Group(func(r chi.Router) {
 		r.Use(requireAdmin)

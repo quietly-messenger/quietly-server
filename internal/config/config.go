@@ -54,6 +54,13 @@ type Limits struct {
 	RequestsPerMinute     int // per-IP general request limit
 	WsPingIntervalS       int // server control-ping cadence
 	WsIdleTimeoutS        int // close an idle socket after this
+	// RecipientMessagesPerMinute meters POST /v1/messages per recipient device
+	// (§6.1 requires a per-recipient limit; audit M5).
+	RecipientMessagesPerMinute int
+	// MaxQueuedPerDevice caps undelivered messages per recipient device so a
+	// token holder cannot grow one queue (and the database) without bound
+	// (audit M5).
+	MaxQueuedPerDevice int
 }
 
 // DefaultLimits returns the documented §15 defaults, so callers (and tests)
@@ -78,6 +85,9 @@ func DefaultLimits() Limits {
 		RequestsPerMinute:     120,
 		WsPingIntervalS:       30,
 		WsIdleTimeoutS:        90,
+
+		RecipientMessagesPerMinute: 60,
+		MaxQueuedPerDevice:         2000,
 	}
 }
 
@@ -259,6 +269,12 @@ func LoadLimits() Limits {
 	}
 	if v := envInt("WS_IDLE_TIMEOUT_S"); v > 0 {
 		l.WsIdleTimeoutS = v
+	}
+	if v := envInt("RECIPIENT_MESSAGES_PER_MINUTE"); v > 0 {
+		l.RecipientMessagesPerMinute = v
+	}
+	if v := envInt("MAX_QUEUED_PER_DEVICE"); v > 0 {
+		l.MaxQueuedPerDevice = v
 	}
 	return l
 }

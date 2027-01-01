@@ -5,6 +5,7 @@ package device
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"time"
 
 	"github.com/quietly-messenger/quietly-crypto/identity"
@@ -61,31 +62,30 @@ func tokenHash(token []byte) []byte {
 }
 
 // Register creates a new device for an existing user, enforcing the device
-// limit (§12.3).
+// limit (§12.3). The limit is checked atomically with the insert by the store
+// (audit L5): a count here followed by a separate insert let concurrent
+// registrations exceed max_devices_per_account.
 func (s *Service) Register(ctx context.Context, userID string, reg api.DeviceRegistration) (*api.DeviceResponse, error) {
-	if err := VerifyRegistration(reg, s.limits.DeliveryTokenBytes); err != nil {
-		return nil, err
-	}
-	n, err := s.store.CountActiveDevices(ctx, userID)
-	if err != nil {
-		return nil, api.Errorf(api.CodeInternalError, "device count failed")
-	}
-	if n >= s.limits.MaxDevicesPerAccount {
-		return nil, api.Errorf(api.CodeDeviceLimitReached, "device limit reached")
-	}
-	return s.Create(ctx, userID, reg)
+	return s.create(ctx, userID, reg, s.limits.MaxDevicesPerAccount)
 }
 
 // Create creates a device without the active-device limit check (used for
 // device 1 at account creation).
 func (s *Service) Create(ctx context.Context, userID string, reg api.DeviceRegistration) (*api.DeviceResponse, error) {
+	return s.create(ctx, userID, reg, 0)
+}
+
+func (s *Service) create(ctx context.Context, userID string, reg api.DeviceRegistration, maxActive int) (*api.DeviceResponse, error) {
 	d, prekeys, err := s.PrepareDevice(userID, reg)
 	if err != nil {
 		return nil, err
 	}
-	created, err := s.store.CreateDevice(ctx, d, prekeys)
+	created, err := s.store.CreateDevice(ctx, d, prekeys, maxActive)
 	if err != nil {
-		if err == storage.ErrConflict {
+		switch {
+		case errors.Is(err, storage.ErrLimitExceeded):
+			return nil, api.Errorf(api.CodeDeviceLimitReached, "device limit reached")
+		case errors.Is(err, storage.ErrConflict):
 			return nil, api.Errorf(api.CodePrekeyIDConflict, "prekey id conflict")
 		}
 		return nil, api.Errorf(api.CodeInternalError, "device creation failed")

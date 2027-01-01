@@ -176,11 +176,22 @@ func (s *Store) GetUser(_ context.Context, userID string) (*storage.User, error)
 
 // --- Devices ---
 
-func (s *Store) CreateDevice(_ context.Context, d *storage.Device, prekeys []storage.OneTimePreKey) (*storage.Device, error) {
+func (s *Store) CreateDevice(_ context.Context, d *storage.Device, prekeys []storage.OneTimePreKey, maxActive int) (*storage.Device, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.users[d.UserID]; !ok {
 		return nil, storage.ErrNotFound
+	}
+	if maxActive > 0 {
+		active := 0
+		for k, dev := range s.devices {
+			if k.userID == d.UserID && dev.RevokedAt == nil {
+				active++
+			}
+		}
+		if active >= maxActive {
+			return nil, storage.ErrLimitExceeded
+		}
 	}
 	next := 1
 	for k := range s.devices {
@@ -442,6 +453,18 @@ func (s *Store) EnqueueMessage(_ context.Context, m *storage.Message) error {
 	}
 	s.messages[m.ID] = cloneMessage(m)
 	return nil
+}
+
+func (s *Store) CountQueuedMessages(_ context.Context, userID string, deviceID int) (int, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for _, m := range s.messages {
+		if m.RecipientUserID == userID && m.RecipientDeviceID == deviceID {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (s *Store) ListMessages(_ context.Context, userID string, deviceID int, now time.Time, limit int) ([]storage.Message, error) {
