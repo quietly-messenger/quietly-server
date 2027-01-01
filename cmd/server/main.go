@@ -102,6 +102,7 @@ func serve(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("tls: %w", err)
 	}
+	defer srv.Close()
 	go srv.Run(ctx)
 	return listen(ctx, cfg.Addr, srv, tlsCfg)
 }

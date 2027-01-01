@@ -1,0 +1,180 @@
+# Protocol v2: JSON shapes of the HTTP interface
+
+[`PROTOCOL.md`](PROTOCOL.md) says what the calls mean and who may make them. This file says how their bodies look, as the server implements them, and settles details that the specification leaves open. Where the two disagree, `PROTOCOL.md` is right and the server has a bug.
+
+## Conventions
+
+- Binary values are base64url without padding, decoded strictly: one value has one spelling. `b64(n)` below means n bytes.
+- Every JSON request body has `"v": "quietly/2"`; anything else is `version_mismatch`. Every answer with a body has it too.
+- Writes without a result answer `204` with an empty body. All answers are `Cache-Control: no-store`.
+- An error is `{ "v", "code", "message" }`. Branch on `code`. `rate_limited` comes with `Retry-After` in seconds, except where noted.
+- User ids are lower-case UUIDs. Device ids are numbers. Times are Unix milliseconds.
+- **HOST** of a request signature is what the server knows from its `SERVER_HOSTS` setting: lower case, with the port unless it is 443, for example `localhost:8080`. The host name in a device list has the same form and stays the same for the life of the account.
+- The path that is signed includes the query string, exactly as it is sent.
+
+Headers of a signed request:
+
+```
+X-Quietly-Version:   quietly/2
+X-Quietly-Device:    <user_id>.<device_id>
+X-Quietly-Timestamp: <unix ms>
+X-Quietly-Nonce:     <b64(16)>
+X-Quietly-Signature: <b64(3373)>
+```
+
+Error codes that `PROTOCOL.md` does not name:
+
+| Code | HTTP | When |
+|---|---|---|
+| `conflict` | 409 | a token version or manifest id that does not follow the stored one; an account with this key exists or existed |
+| `not_found` | 404 | no such path |
+
+## Shared parts
+
+```
+signed list      "list": b64, "list_sig": b64(3373)
+signed manifest  "manifest": b64, "manifest_sig": b64(3373), "one_time_prekeys": [ { "id": 101, "key": b64(1600) }, … ]
+```
+
+`one_time_prekeys` holds exactly the keys that the manifest names.
+
+## Server
+
+### `GET /v2/server`
+
+```json
+{ "v": "quietly/2", "suites": [513], "registration": "open",
+  "pow": { "challenge": "b64(56)", "bits": 20, "window_ms": 300000 },
+  "limits": { "max_devices_per_account": 5, "token_overlap_days": 7, "message_ttl_days": 30, "intro_pow_bits": 18 },
+  "server_time": 1798800000000 }
+```
+
+Each call gives a new challenge. It is for one registration attempt: once the server has checked the proof, it is spent, and a second try gets `pow_stale`.
+
+## Accounts
+
+### `POST /v2/accounts`
+
+Signed with the key in `record`.
+
+```json
+{ "v": "quietly/2", "username": "alice",
+  "pow": { "challenge": "b64(56)", "nonce": 4711 },
+  "aik": "b64(1984)", "record": "b64(3229)",
+  "list": "…", "list_sig": "…",
+  "manifest": "…", "manifest_sig": "…", "one_time_prekeys": [ … ],
+  "intro_token": "b64(32)", "contact_token": { "hash": "b64(32)", "ver": 1 } }
+```
+
+`201`: `{ "v", "user_id", "device_id": 1, "username" }`. Errors: `username_invalid`, `username_taken`, `registration_closed`, `pow_invalid`, `pow_stale`, `signature_invalid`, `invalid_payload`, `conflict`.
+
+`pow.nonce` is a JSON number. Both tokens start at version 1.
+
+### `GET /v2/users/{username}` and `GET /v2/identity/{user_id}`
+
+```json
+{ "v": "quietly/2", "user_id": "…", "username": "alice", "aik": "b64(1984)",
+  "resets": [ { "statement": "b64(4018)", "sig": "b64(3373)" } ],
+  "list": "…", "list_sig": "…", "records": [ "b64(3229)" ], "intro_token": "b64(32)" }
+```
+
+`resets` is in the order in which they happened and may be empty. Unknown and deleted accounts are both `user_not_found`.
+
+### `GET /v2/identity/{user_id}/devices/{device_id}/bundle`
+
+```json
+{ "v": "quietly/2", "user_id": "…", "device_id": 1, "suite": 513,
+  "manifest": "…", "manifest_sig": "…", "one_time_prekey": { "id": 101, "key": "b64(1600)" } }
+```
+
+`one_time_prekey` is `null` when none is left. Errors: `device_unknown`, `device_not_ready`.
+
+### `PUT /v2/device-list`
+
+Signed by the primary. `records` holds one record for each device that is new in the list, and nothing else.
+
+```json
+{ "v": "quietly/2", "list": "…", "list_sig": "…", "records": [ "b64(3229)" ] }
+```
+
+Errors: `forbidden` (not the primary), `list_conflict`, `device_limit_reached`, `suite_unsupported`, `signature_invalid`, `invalid_payload`. The primary device cannot hand over its role here; that is what a restore is for.
+
+### `PUT /v2/devices/self/prekeys`
+
+`{ "v", "manifest", "manifest_sig", "one_time_prekeys" }`. `conflict` if the manifest id does not grow. A repeat of the stored manifest succeeds and does not bring used keys back.
+
+### `PUT /v2/account/intro-token`, `PUT /v2/account/contact-token`
+
+```json
+{ "v": "quietly/2", "token": "b64(32)", "ver": 2 }
+{ "v": "quietly/2", "hash": "b64(32)", "ver": 2, "stop_previous": false }
+```
+
+Both tokens have versions, and the same rule holds for both: exactly one higher, or a repeat of what is stored. `stop_previous` is "stop now" of §11.1: it ends the overlap of all earlier contact tokens. It may also be set on a repeat of the current version. A replaced intro token stops working at once.
+
+### `GET /v2/account/state?start=N`
+
+```json
+{ "v": "quietly/2", "username": "alice", "intro_token_ver": 1, "contact_token_ver": 1,
+  "device_list_version": 1, "start_counter": 6 }
+```
+
+`start` is the start counter of §14.2 and may be left out. `start_counter` in the answer is the highest value stored **before** this request. Raise the counter before every attempt and not only once per start: after a lost answer, the same value would look like a restored copy.
+
+### `POST /v2/account/restore`
+
+`{ "v", "list", "list_sig" }` from a linked device. A fresh installation adds `record`, `manifest`, `manifest_sig` and `one_time_prekeys`, and signs with the key in `record`.
+
+### `DELETE /v2/account`
+
+`{ "v", "timestamp": ms, "sig": b64(3373) }`, where `sig` signs user id and timestamp with the account key. The timestamp may be five minutes off. Afterwards the account's devices get `device_revoked` with `"account_deleted": { "timestamp", "sig" }` in the error, which is the statement they can check (§3.7).
+
+## Messages
+
+### `POST /v2/messages`
+
+Not signed. Headers `X-Quietly-Version` and `X-Quietly-Delivery-Token: <b64(32)>`, the token itself and not its hash.
+
+```json
+{ "v": "quietly/2", "recipient": { "user_id": "…", "device_id": 1 }, "sealed": "b64", "quiet": false,
+  "pow": { "ts": 1798800000000, "nonce": 4711 } }
+```
+
+`quiet` is required. `pow` is needed with the intro token and ignored with the contact token. `202`: `{ "v", "id", "server_ts" }`.
+
+| Error | Meaning |
+|---|---|
+| `delivery_rejected` | everything that is wrong on the recipient's side, always the same |
+| `pow_invalid`, `pow_stale` | intro token without a valid proof |
+| `payload_too_large` | above 64 KiB, or above 16 KiB with the intro token |
+| `invalid_payload` | not one of the padded sizes |
+| `rate_limited` with `Retry-After` | too many messages for this recipient, try later |
+| `rate_limited` **without** `Retry-After` | this device's queue is full; do not retry (§11.2) |
+
+### `GET /v2/messages?limit=100`
+
+```json
+{ "v": "quietly/2", "remaining": 0,
+  "messages": [ { "v": "quietly/2", "id": "26 characters", "recipient": { "user_id": "…", "device_id": 1 },
+                  "tier": "contact", "quiet": false, "sealed": "…", "server_ts": 0, "ttl_expires_at": 0 } ],
+  "gap": { "id": 3, "contact": 2, "intro": 1, "since": 0, "until": 0 } }
+```
+
+Messages come in order of arrival and come again until they are acknowledged, so acknowledge before fetching on. One answer holds at most `limit` messages (500 at most) and about 4 MiB of content. `remaining` counts everything that waits and is not in this answer. `gap` is there only if messages were refused because the queue was full.
+
+### `POST /v2/messages/ack`
+
+`{ "v", "ids": [ … up to 100 … ], "gap": 3 }`. Both are optional. `gap` confirms the marker with that id; if more messages were refused since, it stays. Unknown ids are ignored.
+
+### `GET /v2/ws`
+
+Signed like any `GET`. JSON text frames:
+
+| From | Frame |
+|---|---|
+| server | `{ "type": "message", "v", "envelope": { … } }` for each new message while connected |
+| server | `{ "type": "account", "v", "device_list_version": 4 }` after the account got a new device list |
+| server | `{ "type": "error", "v", "code", "message" }`, `{ "type": "pong", "v" }` |
+| client | `{ "type": "ack", "ids": [ … ], "gap": 3 }`, `{ "type": "ping" }` |
+
+Nothing is pushed on connecting: connect first, then fetch the queue. The server pings every 30 seconds and closes a connection that is silent for 90. A device has one connection; a new one replaces the old. A connection that cannot keep up is closed.

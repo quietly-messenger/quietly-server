@@ -40,6 +40,17 @@ type Settings struct {
 	TokenOverlap time.Duration
 	UsernameHold time.Duration
 
+	MessageTTL       time.Duration
+	DeliveryJitter   time.Duration // random hold before a message is visible
+	IntroPowBits     int
+	IntroPerHour     int
+	IntroQueueMax    int
+	ContactPerMinute int
+	ContactQueueMax  int
+
+	WSPing time.Duration
+	WSIdle time.Duration
+
 	RequestsPerMinute int
 	LookupsPerHour    int // each kind of first-contact lookup, per address
 
@@ -114,6 +125,17 @@ func Load() (*Settings, error) {
 		TokenOverlap: days(r.number("TOKEN_OVERLAP_DAYS", 7, 0, 90)),
 		UsernameHold: days(r.number("USERNAME_HOLD_DAYS", 30, 0, 3650)),
 
+		MessageTTL:       days(r.number("MESSAGE_TTL_DAYS", 30, 1, 365)),
+		DeliveryJitter:   time.Duration(r.number("DELIVERY_JITTER_MS", 0, 0, 5000)) * time.Millisecond,
+		IntroPowBits:     r.number("INTRO_POW_BITS", 18, 1, pow.MaxDifficultyV2),
+		IntroPerHour:     r.number("INTRO_PER_HOUR", 120, 1, 1_000_000),
+		IntroQueueMax:    r.number("INTRO_QUEUE_MAX", 200, 1, 1_000_000),
+		ContactPerMinute: r.number("CONTACT_PER_MINUTE", 300, 1, 1_000_000),
+		ContactQueueMax:  r.number("CONTACT_QUEUE_MAX", 5000, 1, 1_000_000),
+
+		WSPing: time.Duration(r.number("WS_PING_INTERVAL_S", 30, 1, 3600)) * time.Second,
+		WSIdle: time.Duration(r.number("WS_IDLE_TIMEOUT_S", 90, 2, 7200)) * time.Second,
+
 		RequestsPerMinute: r.number("REQUESTS_PER_MINUTE", 120, 1, 1_000_000),
 		LookupsPerHour:    r.number("BUNDLE_FETCH_PER_HOUR", 60, 1, 1_000_000),
 
@@ -123,6 +145,9 @@ func Load() (*Settings, error) {
 	r.hosts(s)
 	r.proxies(s)
 	r.level(s)
+	if s.WSIdle <= s.WSPing {
+		r.fail("WS_IDLE_TIMEOUT_S", "must be longer than WS_PING_INTERVAL_S")
+	}
 	if len(r.errs) > 0 {
 		return nil, errors.Join(r.errs...)
 	}
