@@ -46,7 +46,7 @@ Federation (trust service + gateway) ships as an experimental first cut, inbound
 
 ### Prerequisites
 
-- Go 1.26.12
+- Go 1.27.5
 - Docker and Docker Compose
 - `golang-migrate` CLI, installed as `migrate`:
   ```bash
@@ -57,13 +57,11 @@ Federation (trust service + gateway) ships as an experimental first cut, inbound
 ### Run the full stack with Docker
 
 The easiest way to run everything — PostgreSQL, the home server, the trust
-service, and the federation gateway — is Docker Compose. Build from the parent
-directory that contains both `quietly-server` and `quietly-crypto` (the server's
-`go.mod` references quietly-crypto via a local `replace`):
+service, and the federation gateway — is Docker Compose. quietly-crypto is pinned
+by commit in `go.mod`, so this repository is all you need:
 
 ```bash
 git clone https://github.com/quietly-messenger/quietly-server.git
-git clone https://github.com/quietly-messenger/quietly-crypto.git
 cd quietly-server
 cp .env.example .env   # DATABASE_URL already points at the `postgres` service
 
@@ -105,6 +103,21 @@ make run
 The server listens on `:8080` by default (configurable, see below).
 
 The server itself reads only the process environment; it never opens `.env`. Locally, the `Makefile` loads `.env` and exports it before running. In deployment, configuration comes from systemd `Environment=` or whatever supervisor you use — no `.env` file is involved.
+
+### Protocol v2
+
+Protocol v2 is being built next to v1. Its endpoints live under `/v2`; the v1 routes are off unless `V1_TEST_ROUTES=true`, which works only on a loopback address. For client development, one command starts a throwaway server with its own database, open registration and cheap proofs of work:
+
+```bash
+make dev-server   # http://localhost:8080, needs PostgreSQL binaries or DATABASE_URL
+```
+
+Registration is closed on a new server. The operator switches it without a restart:
+
+```bash
+docker compose exec server quietly-server admin registration show
+docker compose exec server quietly-server admin registration open    # or: closed
+```
 
 ### Common commands
 
@@ -180,6 +193,8 @@ The server is configured entirely through environment variables. See `.env.examp
 | Variable | Description | Default |
 |---|---|---|
 | `SERVER_ADDR` | listen address | `:8080` |
+| `SERVER_HOSTS` | names clients use for this server, comma-separated; part of every v2 request signature | — |
+| `V1_TEST_ROUTES` | serve protocol v1 for local tests; loopback only | `false` |
 | `DATABASE_URL` | Postgres connection string | — |
 | `MESSAGE_TTL_DAYS` | offline message expiry | `30` |
 | `LOG_LEVEL` | `debug`/`info`/`warn`/`error` | `info` |

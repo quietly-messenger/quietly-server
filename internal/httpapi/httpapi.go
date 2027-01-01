@@ -1,0 +1,310 @@
+// Package httpapi maps the v2 HTTP interface (api/v2/PROTOCOL.md §14.2) to the
+// services. Handlers parse, call one service method and answer.
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/quietly-messenger/quietly-server/internal/ratelimit"
+	"github.com/quietly-messenger/quietly-server/internal/registry"
+	"github.com/quietly-messenger/quietly-server/internal/reqauth"
+	"github.com/quietly-messenger/quietly-server/internal/wire"
+)
+
+// maxBody bounds a JSON request body. The largest legitimate one is a
+// registration or restore with its manifest, about 90 KB.
+const maxBody = 256 << 10
+
+// trackedAddresses is how many source addresses the limiters remember.
+const trackedAddresses = 50_000
+
+// Options are the limits and public parameters of the HTTP layer.
+type Options struct {
+	TrustedProxies    []netip.Prefix
+	RequestsPerMinute int
+	LookupsPerHour    int
+	Limits            wire.Limits
+}
+
+// API serves /v2.
+type API struct {
+	opts     Options
+	auth     *reqauth.Auth
+	registry *registry.Service
+	mode     func(context.Context) (registry.Mode, error)
+	requests *ratelimit.Limiter
+	lookups  *ratelimit.Limiter
+}
+
+// New builds the API.
+func New(opts Options, auth *reqauth.Auth, reg *registry.Service, mode func(context.Context) (registry.Mode, error)) *API {
+	return &API{
+		opts: opts, auth: auth, registry: reg, mode: mode,
+		requests: ratelimit.New(float64(opts.RequestsPerMinute)/60, opts.RequestsPerMinute, trackedAddresses),
+		lookups:  ratelimit.New(float64(opts.LookupsPerHour)/3600, opts.LookupsPerHour, trackedAddresses),
+	}
+}
+
+// Register mounts the routes on r.
+func (a *API) Register(r chi.Router) {
+	r.Route("/v2", func(r chi.Router) {
+		r.Use(a.limitRequests)
+		r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+			wire.WriteError(w, wire.Errorf(wire.CodeNotFound, "no such endpoint"))
+		})
+
+		r.Get("/server", a.serverInfo)
+
+		// The key that signs these is in the body (§14.1).
+		r.Post("/accounts", a.createAccount)
+		r.Post("/account/restore", a.restore)
+
+		// First contact. A signature here would tell the server who looks for
+		// whom.
+		r.Get("/users/{username}", a.userByName)
+		r.Get("/identity/{user_id}", a.userByID)
+		r.Get("/identity/{user_id}/devices/{device_id}/bundle", a.bundle)
+
+		r.Put("/device-list", device(a, a.registry.PutDeviceList))
+		r.Put("/devices/self/prekeys", device(a, a.registry.PutPrekeys))
+		r.Put("/account/intro-token", device(a, a.registry.PutIntroToken))
+		r.Put("/account/contact-token", device(a, a.registry.PutContactToken))
+		r.Delete("/account", device(a, a.registry.Delete))
+		r.Get("/account/state", a.accountState)
+	})
+}
+
+// fail answers with err. What is not a protocol error goes to the log, without
+// anything from the request.
+func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
+	if wire.CodeOf(err) == "" && !errors.Is(err, context.Canceled) {
+		slog.Error("request failed", "route", chi.RouteContext(r.Context()).RoutePattern(), "error", err)
+	}
+	wire.WriteError(w, err)
+}
+
+// decode parses a JSON body and checks its version.
+func decode(body []byte, dst wire.Versioned) error {
+	if err := json.Unmarshal(body, dst); err != nil {
+		return wire.Errorf(wire.CodeInvalidPayload, "invalid JSON body")
+	}
+	if dst.ProtocolVersion() != wire.Version {
+		return wire.Errorf(wire.CodeVersionMismatch, "unsupported protocol version")
+	}
+	return nil
+}
+
+// device wraps a write that a device of the current list signs and that
+// answers 204.
+func device[T any, P interface {
+	*T
+	wire.Versioned
+}](a *API, fn func(context.Context, *reqauth.Caller, P) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		c, q, err := a.auth.Authenticate(w, r, maxBody)
+		if err != nil {
+			a.fail(w, r, err)
+			return
+		}
+		in := P(new(T))
+		if err = decode(q.Body(), in); err == nil {
+			err = fn(r.Context(), c, in)
+		}
+		if err != nil {
+			a.fail(w, r, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// selfSigned reads a request whose signing key is in its own body. The service
+// verifies the signature once it has taken the key from there.
+func (a *API) selfSigned(w http.ResponseWriter, r *http.Request, dst wire.Versioned) (*reqauth.Request, error) {
+	q, err := a.auth.Read(r)
+	if err != nil {
+		return nil, err
+	}
+	if err := q.ReadBody(w, r, maxBody); err != nil {
+		return nil, err
+	}
+	return q, decode(q.Body(), dst)
+}
+
+func (a *API) serverInfo(w http.ResponseWriter, r *http.Request) {
+	mode, err := a.mode(r.Context())
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	params, err := a.registry.PowParams()
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	wire.WriteJSON(w, http.StatusOK, &wire.ServerInfo{
+		V: wire.Version, Suites: []uint16{wire.Suite}, Registration: string(mode),
+		Pow: *params, Limits: a.opts.Limits, ServerTime: time.Now().UnixMilli(),
+	})
+}
+
+func (a *API) createAccount(w http.ResponseWriter, r *http.Request) {
+	var in wire.CreateAccount
+	q, err := a.selfSigned(w, r, &in)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	out, err := a.registry.Create(r.Context(), q, &in)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	wire.WriteJSON(w, http.StatusCreated, out)
+}
+
+func (a *API) restore(w http.ResponseWriter, r *http.Request) {
+	var in wire.Restore
+	q, err := a.selfSigned(w, r, &in)
+	if err == nil {
+		err = a.registry.Restore(r.Context(), q, &in)
+	}
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// allowLookup meters one kind of first-contact lookup per source address.
+func (a *API) allowLookup(w http.ResponseWriter, r *http.Request, kind string) bool {
+	if a.lookups.Allow(kind + ":" + a.sourceKey(r)) {
+		return true
+	}
+	wire.WriteError(w, wire.RateLimited(time.Hour/time.Duration(a.opts.LookupsPerHour), "too many lookups"))
+	return false
+}
+
+func (a *API) userByName(w http.ResponseWriter, r *http.Request) {
+	if !a.allowLookup(w, r, "username") {
+		return
+	}
+	out, err := a.registry.IdentityByUsername(r.Context(), chi.URLParam(r, "username"))
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	wire.WriteJSON(w, http.StatusOK, out)
+}
+
+func (a *API) userByID(w http.ResponseWriter, r *http.Request) {
+	if !a.allowLookup(w, r, "identity") {
+		return
+	}
+	out, err := a.registry.IdentityByID(r.Context(), chi.URLParam(r, "user_id"))
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	wire.WriteJSON(w, http.StatusOK, out)
+}
+
+func (a *API) bundle(w http.ResponseWriter, r *http.Request) {
+	if !a.allowLookup(w, r, "bundle") {
+		return
+	}
+	id, err := wire.ParseDeviceID(chi.URLParam(r, "device_id"))
+	if err != nil {
+		a.fail(w, r, wire.Errorf(wire.CodeDeviceUnknown, "device unknown"))
+		return
+	}
+	out, err := a.registry.Bundle(r.Context(), chi.URLParam(r, "user_id"), id)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	wire.WriteJSON(w, http.StatusOK, out)
+}
+
+func (a *API) accountState(w http.ResponseWriter, r *http.Request) {
+	c, _, err := a.auth.Authenticate(w, r, maxBody)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	var start uint64
+	if v := r.URL.Query().Get("start"); v != "" {
+		if start, err = strconv.ParseUint(v, 10, 64); err != nil || start > math.MaxInt64 {
+			a.fail(w, r, wire.Errorf(wire.CodeInvalidPayload, "start must be a positive number"))
+			return
+		}
+	}
+	out, err := a.registry.State(r.Context(), c, start)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	wire.WriteJSON(w, http.StatusOK, out)
+}
+
+func (a *API) limitRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !a.requests.Allow(a.sourceKey(r)) {
+			wire.WriteError(w, wire.RateLimited(time.Minute, "too many requests"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// sourceKey is the key under which a client's address is metered: the IPv4
+// address, or the /64 of an IPv6 address.
+func (a *API) sourceKey(r *http.Request) string {
+	return ratelimit.AddressKey(a.clientIP(r))
+}
+
+// clientIP returns the address of the client. X-Forwarded-For counts only when
+// the peer is a configured proxy; it is then read from the right, past further
+// trusted proxies, because everything to the left of the first untrusted
+// address was written by the client itself (audit F-23).
+func (a *API) clientIP(r *http.Request) string {
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	peer := ap.Addr().Unmap()
+	if !a.trusted(peer) {
+		return peer.String()
+	}
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0; i-- {
+		ip, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		if err != nil {
+			break
+		}
+		if ip = ip.Unmap(); !a.trusted(ip) {
+			return ip.String()
+		}
+	}
+	return peer.String()
+}
+
+func (a *API) trusted(ip netip.Addr) bool {
+	for _, p := range a.opts.TrustedProxies {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}

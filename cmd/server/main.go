@@ -1,181 +1,141 @@
+// Command server is the Quietly home server. "server admin ..." runs the
+// operator's commands instead.
 package main
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/quietly-messenger/quietly-server/internal/account"
-	"github.com/quietly-messenger/quietly-server/internal/auth"
-	"github.com/quietly-messenger/quietly-server/internal/config"
-	"github.com/quietly-messenger/quietly-server/internal/device"
-	"github.com/quietly-messenger/quietly-server/internal/message"
-	"github.com/quietly-messenger/quietly-server/internal/notify"
-	"github.com/quietly-messenger/quietly-server/internal/push"
-	"github.com/quietly-messenger/quietly-server/internal/storage"
-	"github.com/quietly-messenger/quietly-server/internal/storage/postgres"
-	transporthttp "github.com/quietly-messenger/quietly-server/internal/transport/http"
+	"github.com/quietly-messenger/quietly-server/internal/admincmd"
+	"github.com/quietly-messenger/quietly-server/internal/db"
+	"github.com/quietly-messenger/quietly-server/internal/home"
+	"github.com/quietly-messenger/quietly-server/internal/settings"
 	"github.com/quietly-messenger/quietly-server/internal/transport/tlsconfig"
-	"github.com/quietly-messenger/quietly-server/internal/transport/ws"
 )
 
 func main() {
-	cfg, err := config.Load()
-	if err != nil {
-		slog.Error("config", "error", err)
-		os.Exit(1)
-	}
-	if cfg.PushAllowInsecureDev {
-		slog.Warn("push endpoint validation relaxed — development only", "env", "PUSH_ALLOW_INSECURE_DEV")
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	var err error
+	if len(os.Args) > 1 {
+		err = command(ctx, os.Args[1:])
+	} else {
+		err = serve(ctx)
+	}
 	if err != nil {
-		slog.Error("database", "error", err)
-		os.Exit(1)
+		if !errors.Is(err, admincmd.ErrUsage) {
+			fmt.Fprintln(os.Stderr, "error:", err)
+		}
+		stop()
+		os.Exit(1) //nolint:gocritic // stop was called
+	}
+}
+
+// command runs "admin ...". It needs only the database.
+func command(ctx context.Context, args []string) error {
+	if args[0] != "admin" {
+		return fmt.Errorf("unknown command %q; run without arguments to start the server", args[0])
+	}
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		return errors.New("DATABASE_URL not set")
+	}
+	pool, err := connect(ctx, url)
+	if err != nil {
+		return err
 	}
 	defer pool.Close()
+	cmd := &admincmd.Command{Store: db.New(pool), Stdout: os.Stdout, Stderr: os.Stderr}
+	return cmd.Run(ctx, args[1:])
+}
 
+func connect(ctx context.Context, url string) (*pgxpool.Pool, error) {
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		return nil, fmt.Errorf("database: %w", err)
+	}
 	if err := pool.Ping(ctx); err != nil {
-		slog.Error("database ping", "error", err)
-		os.Exit(1)
+		pool.Close()
+		return nil, fmt.Errorf("database: %w", err)
+	}
+	return pool, nil
+}
+
+func serve(ctx context.Context) error {
+	cfg, err := settings.Load()
+	if err != nil {
+		return err
+	}
+	slog.SetLogLoggerLevel(cfg.LogLevel)
+
+	pool, err := connect(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	srv, err := home.New(ctx, cfg, pool)
+	if err != nil {
+		return err
+	}
+	if cfg.V1TestRoutes {
+		slog.Warn("serving protocol v1 for local tests", "env", "V1_TEST_ROUTES")
+		v1, closeV1, err := v1Handler(ctx, pool)
+		if err != nil {
+			return err
+		}
+		defer closeV1()
+		srv.Router.Handle("/v1/*", v1)
 	}
 
-	store := postgres.New(pool)
-	limits := cfg.Limits
-
-	deviceSvc := device.New(store, limits)
-	accountSvc := account.New(store, deviceSvc, limits)
-	messageSvc := message.New(store, limits)
-
-	hub := ws.NewHub(ws.Options{
-		PingInterval:   time.Duration(limits.WsPingIntervalS) * time.Second,
-		IdleTimeout:    time.Duration(limits.WsIdleTimeoutS) * time.Second,
-		AllowedOrigins: cfg.WsAllowedOrigins,
-	})
-	hub.SetAck(func(userID string, deviceID int, id string) error {
-		return messageSvc.Ack(context.Background(), userID, deviceID, id)
-	})
-	dispatcher := push.NewDispatcher(store, cfg.PushAllowInsecureDev)
-	hub.SetWake(dispatcher.Enqueue)
-
-	// Message notifications are released at each message's not_before (§15
-	// delivery_jitter_ms, TASK-001 B) via a bounded scheduler; on boot, recover
-	// notifications still unreleased at the previous shutdown.
-	scheduler := notify.New(hub.NotifyMessage, 10000)
-	defer scheduler.Close()
-	if err := scheduler.Recover(ctx, store); err != nil {
-		slog.Error("recover pending notifications", "error", err)
-	}
-
-	srv := transporthttp.NewServer(accountSvc, deviceSvc, messageSvc, limits, hub, scheduler.Schedule, cfg.TrustedProxies, cfg.PushAllowInsecureDev)
-	nonces := auth.NewNonceCache(time.Duration(limits.AuthSkewMs*2) * time.Millisecond)
-	handler := srv.Router(store, time.Duration(limits.AuthSkewMs)*time.Millisecond, nonces)
-
-	addr := netAddr(cfg)
 	tlsCfg, err := tlsconfig.FromEnv()
 	if err != nil {
-		slog.Error("tls", "error", err)
-		os.Exit(1)
+		return fmt.Errorf("tls: %w", err)
 	}
-	// Timeouts bound slowloris and idle-body attacks (audit F-12). The
-	// WebSocket handler manages its own per-frame deadlines after hijacking
-	// the connection.
-	httpServer := &http.Server{
+	go srv.Run(ctx)
+	return listen(ctx, cfg.Addr, srv, tlsCfg)
+}
+
+// listen serves until ctx ends. The timeouts bound slow and idle clients;
+// WebSocket handlers manage their own deadlines once they took the connection
+// over.
+func listen(ctx context.Context, addr string, h http.Handler, tlsCfg *tls.Config) error {
+	srv := &http.Server{
 		Addr:              addr,
-		Handler:           handler,
+		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 		TLSConfig:         tlsCfg,
 	}
-
-	go ttlCleanup(ctx, store, time.Hour, cfg.Limits)
-
+	done := make(chan error, 1)
 	go func() {
 		slog.Info("listening", "addr", addr, "tls", tlsCfg != nil)
 		if tlsCfg != nil {
-			err = httpServer.ListenAndServeTLS("", "")
-		} else {
-			slog.Warn("TLS not configured; PROTOCOL.md §1 requires HTTPS — set TLS_CERT_FILE/TLS_KEY_FILE or run behind a TLS terminator")
-			err = httpServer.ListenAndServe()
-		}
-		if err != nil && err != http.ErrServerClosed {
-			slog.Error("http", "error", err)
-			stop()
-		}
-	}()
-
-	<-ctx.Done()
-	slog.Info("shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = httpServer.Shutdown(shutdownCtx)
-}
-
-func netAddr(cfg *config.Config) string {
-	return cfg.ServerAddress + ":" + strconv.Itoa(cfg.ServerPort)
-}
-
-// ttlCleanup periodically deletes expired undelivered messages (§15:
-// message_ttl_days), one-time-prekey issuance records that are past their
-// §7.2.1 idempotency window, and delivery receipts past their redelivery
-// window or retention (§12.16), so no table grows without bound (audit F-02
-// residual, TASK-003 B).
-func ttlCleanup(ctx context.Context, store *postgres.Store, interval time.Duration, limits config.Limits) {
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
+			done <- srv.ListenAndServeTLS("", "")
 			return
-		case <-t.C:
-			now := time.Now()
-			n, err := store.DeleteExpiredMessages(ctx, now)
-			if err != nil {
-				slog.Warn("ttl cleanup", "error", err)
-			} else if n > 0 {
-				slog.Info("ttl cleanup", "deleted", n)
-			}
-			// Issuance records only matter for the re-fetch window, so prune
-			// with a wide margin.
-			pruned, err := store.PrunePreKeyIssuances(ctx, now.Add(-2*device.OTPIdempotencyWindow))
-			if err != nil {
-				slog.Warn("issuance cleanup", "error", err)
-			} else if pruned > 0 {
-				slog.Info("issuance cleanup", "deleted", pruned)
-			}
-			// Receipts: serve-again only inside the redelivery window, and
-			// never longer than retention even if the client keeps fetching.
-			swept, err := store.DeleteStaleReceipts(ctx,
-				now.Add(-time.Duration(limits.ReceiptRedeliveryS)*time.Second),
-				now.Add(-time.Duration(limits.ReceiptRetentionDays)*24*time.Hour))
-			if err != nil {
-				slog.Warn("receipt cleanup", "error", err)
-			} else if swept > 0 {
-				slog.Info("receipt cleanup", "deleted", swept)
-			}
-			// Expired username holds have no further effect: registration
-			// treats them as absent, and pruning keeps the table small
-			// (§12.17).
-			if holds, err := store.PruneUsernameHolds(ctx, now); err != nil {
-				slog.Warn("username hold cleanup", "error", err)
-			} else if holds > 0 {
-				slog.Info("username hold cleanup", "deleted", holds)
-			}
 		}
+		slog.Warn("no TLS: clients need HTTPS, so put a TLS terminator in front or set TLS_CERT_FILE and TLS_KEY_FILE")
+		done <- srv.ListenAndServe()
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
 	}
+	slog.Info("shutting down")
+	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return srv.Shutdown(shutdown)
 }
-
-var _ storage.Store = (*postgres.Store)(nil)

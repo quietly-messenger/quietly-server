@@ -1,12 +1,12 @@
 module github.com/quietly-messenger/quietly-server
 
-go 1.26.12
+go 1.27.5
 
 require (
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/jackc/pgx/v5 v5.11.0
-	github.com/quietly-messenger/quietly-crypto v0.0.0
+	github.com/quietly-messenger/quietly-crypto v0.0.0-20270101183249-799a4f6954bb
 )
 
 require (
@@ -18,5 +18,3 @@ require (
 	golang.org/x/sys v0.49.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 )
-
-replace github.com/quietly-messenger/quietly-crypto => ../quietly-crypto

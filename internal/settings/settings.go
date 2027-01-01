@@ -1,0 +1,203 @@
+// Package settings reads the server's configuration from the environment. A
+// value that cannot be used stops the start: falling back to a default would
+// leave the operator believing that the setting took effect.
+package settings
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/quietly-messenger/quietly-crypto/account"
+	"github.com/quietly-messenger/quietly-crypto/pow"
+
+	"github.com/quietly-messenger/quietly-server/internal/reqauth"
+)
+
+// Settings is the configuration of the home server.
+type Settings struct {
+	Addr        string // listen address, HOST:PORT
+	DatabaseURL string
+	LogLevel    slog.Level
+
+	// Hosts are the names under which clients are set up with this server
+	// (§14.1), normalized. The first one appears in invites.
+	Hosts []string
+	// TrustedProxies are the peers whose X-Forwarded-For header counts.
+	TrustedProxies []netip.Prefix
+
+	AuthSkew  time.Duration
+	PowBits   int
+	PowWindow time.Duration
+
+	MaxDevices   int
+	TokenOverlap time.Duration
+	UsernameHold time.Duration
+
+	RequestsPerMinute int
+	LookupsPerHour    int // each kind of first-contact lookup, per address
+
+	// V1TestRoutes serves protocol v1 next to v2 for client development. It
+	// works only on a loopback address.
+	V1TestRoutes bool
+}
+
+// reader collects every problem, so that an operator sees them all at once.
+type reader struct{ errs []error }
+
+func (r *reader) fail(name, format string, args ...any) {
+	r.errs = append(r.errs, fmt.Errorf("%s: %s", name, fmt.Sprintf(format, args...)))
+}
+
+func (r *reader) required(name string) string {
+	v := os.Getenv(name)
+	if v == "" {
+		r.fail(name, "not set")
+	}
+	return v
+}
+
+func (r *reader) number(name string, def, lo, hi int) int {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < lo || n > hi {
+		r.fail(name, "must be a number from %d to %d", lo, hi)
+		return def
+	}
+	return n
+}
+
+func (r *reader) flag(name string) bool {
+	v := os.Getenv(name)
+	if v == "" {
+		return false
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		r.fail(name, "must be true or false")
+	}
+	return b
+}
+
+func list(name string) []string {
+	var out []string
+	for _, s := range strings.Split(os.Getenv(name), ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// Load reads and checks the configuration.
+func Load() (*Settings, error) {
+	r := &reader{}
+	s := &Settings{
+		Addr:        r.required("SERVER_ADDR"),
+		DatabaseURL: r.required("DATABASE_URL"),
+
+		AuthSkew:  time.Duration(r.number("AUTH_SKEW_MS", 60_000, 1000, 600_000)) * time.Millisecond,
+		PowBits:   r.number("POW_DIFFICULTY", 20, 1, pow.MaxDifficultyV2),
+		PowWindow: time.Duration(r.number("POW_WINDOW_MS", 300_000, 10_000, 3_600_000)) * time.Millisecond,
+
+		// The device list has room for five devices (§3.3).
+		MaxDevices:   r.number("MAX_DEVICES_PER_ACCOUNT", 5, 1, 5),
+		TokenOverlap: days(r.number("TOKEN_OVERLAP_DAYS", 7, 0, 90)),
+		UsernameHold: days(r.number("USERNAME_HOLD_DAYS", 30, 0, 3650)),
+
+		RequestsPerMinute: r.number("REQUESTS_PER_MINUTE", 120, 1, 1_000_000),
+		LookupsPerHour:    r.number("BUNDLE_FETCH_PER_HOUR", 60, 1, 1_000_000),
+
+		V1TestRoutes: r.flag("V1_TEST_ROUTES"),
+	}
+	r.addr(s)
+	r.hosts(s)
+	r.proxies(s)
+	r.level(s)
+	if len(r.errs) > 0 {
+		return nil, errors.Join(r.errs...)
+	}
+	return s, nil
+}
+
+func days(n int) time.Duration { return time.Duration(n) * 24 * time.Hour }
+
+func (r *reader) addr(s *Settings) {
+	if s.Addr == "" {
+		return
+	}
+	host, port, err := net.SplitHostPort(s.Addr)
+	if err != nil {
+		r.fail("SERVER_ADDR", "must be HOST:PORT")
+		return
+	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		r.fail("SERVER_ADDR", "port must be a number from 1 to 65535")
+	}
+	if s.V1TestRoutes && !loopback(host) {
+		r.fail("V1_TEST_ROUTES", "protocol v1 is for local tests only: SERVER_ADDR must be a loopback address such as 127.0.0.1:8080")
+	}
+}
+
+// loopback reports whether host is a literal loopback address or localhost.
+// An empty host and 0.0.0.0 listen everywhere and do not count.
+func loopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
+func (r *reader) hosts(s *Settings) {
+	for _, h := range list("SERVER_HOSTS") {
+		n := reqauth.NormalizeHost(h)
+		if !account.ValidHost(n) {
+			r.fail("SERVER_HOSTS", "%q is not a host name with an optional port", h)
+			continue
+		}
+		s.Hosts = append(s.Hosts, n)
+	}
+	if os.Getenv("SERVER_HOSTS") == "" {
+		r.fail("SERVER_HOSTS", "not set; list the names clients use for this server, for example chat.example.org")
+	}
+}
+
+func (r *reader) proxies(s *Settings) {
+	for _, e := range list("TRUSTED_PROXIES") {
+		if p, err := netip.ParsePrefix(e); err == nil {
+			s.TrustedProxies = append(s.TrustedProxies, p.Masked())
+			continue
+		}
+		ip, err := netip.ParseAddr(e)
+		if err != nil {
+			r.fail("TRUSTED_PROXIES", "%q is neither an address nor a subnet", e)
+			continue
+		}
+		s.TrustedProxies = append(s.TrustedProxies, netip.PrefixFrom(ip, ip.BitLen()))
+	}
+}
+
+func (r *reader) level(s *Settings) {
+	switch v := os.Getenv("LOG_LEVEL"); v {
+	case "", "info":
+		s.LogLevel = slog.LevelInfo
+	case "debug":
+		s.LogLevel = slog.LevelDebug
+	case "warn":
+		s.LogLevel = slog.LevelWarn
+	case "error":
+		s.LogLevel = slog.LevelError
+	default:
+		r.fail("LOG_LEVEL", "must be debug, info, warn or error")
+	}
+}

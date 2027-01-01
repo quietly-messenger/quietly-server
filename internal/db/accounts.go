@@ -1,0 +1,367 @@
+package db
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Manifest is a signed prekey manifest and the one-time prekeys it covers.
+type Manifest struct {
+	ID      uint32
+	Raw     []byte
+	Sig     []byte
+	OneTime []Prekey
+}
+
+// Prekey is a one-time prekey pair.
+type Prekey struct {
+	ID  uint32
+	Key []byte
+}
+
+// List is a signed device list with the values later changes depend on.
+type List struct {
+	Raw          []byte
+	Sig          []byte
+	Version      uint32
+	NextDeviceID uint16
+	Primary      uint16
+}
+
+// Account is an account row.
+type Account struct {
+	UserID          string
+	Username        string
+	AIK             []byte
+	List            List
+	IntroToken      []byte
+	IntroTokenVer   uint32
+	ContactHash     []byte
+	ContactTokenVer uint32
+}
+
+// Device is a device row without its manifest.
+type Device struct {
+	ID     uint16
+	Record []byte
+}
+
+// NewDevice is a device to be added. Manifest is nil for a linked device,
+// which uploads its first one itself.
+type NewDevice struct {
+	Device
+	Manifest *Manifest
+}
+
+// Reset is one link of the chain of account keys: the signed statement and the
+// signature of the old key (§3.6).
+type Reset struct {
+	Statement []byte
+	Sig       []byte
+}
+
+const accountColumns = `user_id::text, username, aik, list, list_sig, list_version,
+	next_device_id, primary_device_id, intro_token, intro_token_ver, contact_hash, contact_token_ver`
+
+func scanAccount(row pgx.Row) (*Account, error) {
+	var a Account
+	err := row.Scan(&a.UserID, &a.Username, &a.AIK, &a.List.Raw, &a.List.Sig, &a.List.Version,
+		&a.List.NextDeviceID, &a.List.Primary, &a.IntroToken, &a.IntroTokenVer, &a.ContactHash, &a.ContactTokenVer)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	return &a, nil
+}
+
+// CreateAccount stores an account with its first device. It returns
+// ErrUsernameTaken or ErrIDReserved without side effects.
+func (s *Store) CreateAccount(ctx context.Context, a *Account, d *NewDevice) error {
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO accounts (user_id, username, aik, list, list_sig, list_version,
+				next_device_id, primary_device_id, intro_token, intro_token_ver, contact_hash, contact_token_ver)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+			a.UserID, a.Username, a.AIK, a.List.Raw, a.List.Sig, a.List.Version,
+			a.List.NextDeviceID, a.List.Primary, a.IntroToken, a.IntroTokenVer, a.ContactHash, a.ContactTokenVer)
+		switch {
+		case violated(err, "accounts_username_key"):
+			return ErrUsernameTaken
+		case violated(err, "accounts_pkey"):
+			return ErrIDReserved
+		case err != nil:
+			return err
+		}
+		// Only now: the insert waits for a concurrent deletion of an account
+		// with the same name or id, and this statement then sees what that
+		// deletion reserved.
+		var held, reserved bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM username_reservations WHERE username = $1 AND until > now()),
+			       EXISTS (SELECT 1 FROM deleted_accounts WHERE user_id = $2)`,
+			a.Username, a.UserID).Scan(&held, &reserved); err != nil {
+			return err
+		}
+		if reserved {
+			return ErrIDReserved
+		}
+		if held {
+			return ErrUsernameTaken
+		}
+		return insertDevice(ctx, tx, a.UserID, d)
+	})
+}
+
+func insertDevice(ctx context.Context, tx pgx.Tx, userID string, d *NewDevice) error {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO account_devices (user_id, device_id, record) VALUES ($1,$2,$3)`,
+		userID, d.ID, d.Record); err != nil {
+		return err
+	}
+	if d.Manifest == nil {
+		return nil
+	}
+	return writeManifest(ctx, tx, userID, d.ID, d.Manifest)
+}
+
+// writeManifest replaces a device's manifest and its whole pool (§4.2). The
+// device row must be locked or new.
+func writeManifest(ctx context.Context, tx pgx.Tx, userID string, deviceID uint16, m *Manifest) error {
+	if _, err := tx.Exec(ctx, `
+		UPDATE account_devices SET manifest_id = $3, manifest = $4, manifest_sig = $5
+		WHERE user_id = $1 AND device_id = $2`, userID, deviceID, m.ID, m.Raw, m.Sig); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM manifest_prekeys WHERE user_id = $1 AND device_id = $2`, userID, deviceID); err != nil {
+		return err
+	}
+	rows := make([][]any, len(m.OneTime))
+	for i, k := range m.OneTime {
+		rows[i] = []any{userID, int32(deviceID), int64(k.ID), k.Key}
+	}
+	_, err := tx.CopyFrom(ctx, pgx.Identifier{"manifest_prekeys"},
+		[]string{"user_id", "device_id", "prekey_id", "key"}, pgx.CopyFromRows(rows))
+	return err
+}
+
+// Account returns an account by id.
+func (s *Store) Account(ctx context.Context, userID string) (*Account, error) {
+	return scanAccount(s.pool.QueryRow(ctx, `SELECT `+accountColumns+` FROM accounts WHERE user_id = $1`, userID))
+}
+
+// Identity is everything that the identity lookups return.
+type Identity struct {
+	Account
+	Devices []Device
+	Resets  []Reset
+}
+
+// IdentityByID returns an identity by account id.
+func (s *Store) IdentityByID(ctx context.Context, userID string) (*Identity, error) {
+	return s.identity(ctx, `user_id = $1`, userID)
+}
+
+// IdentityByUsername returns an identity by username.
+func (s *Store) IdentityByUsername(ctx context.Context, username string) (*Identity, error) {
+	return s.identity(ctx, `username = $1`, username)
+}
+
+// identity reads the account, its devices and its resets from one snapshot, so
+// that the records always match the list.
+func (s *Store) identity(ctx context.Context, where, arg string) (*Identity, error) {
+	var out Identity
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
+		func(tx pgx.Tx) error {
+			a, err := scanAccount(tx.QueryRow(ctx, `SELECT `+accountColumns+` FROM accounts WHERE `+where, arg))
+			if err != nil {
+				return err
+			}
+			out.Account = *a
+			rows, err := tx.Query(ctx, `
+				SELECT device_id, record FROM account_devices
+				WHERE user_id = $1 ORDER BY device_id`, a.UserID)
+			if err != nil {
+				return err
+			}
+			out.Devices, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (d Device, err error) {
+				err = r.Scan(&d.ID, &d.Record)
+				return d, err
+			})
+			if err != nil {
+				return err
+			}
+			rows, err = tx.Query(ctx, `
+				SELECT statement, sig FROM identity_resets
+				WHERE user_id = $1 ORDER BY seq`, a.UserID)
+			if err != nil {
+				return err
+			}
+			out.Resets, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (x Reset, err error) {
+				err = r.Scan(&x.Statement, &x.Sig)
+				return x, err
+			})
+			return err
+		})
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListChange replaces an account's device list. It was checked against the
+// stored list ExpectVersion under the account key ExpectAIK, and applies only
+// if both are still current.
+type ListChange struct {
+	UserID        string
+	ExpectAIK     []byte
+	ExpectVersion uint32
+	List          List
+	Add           []NewDevice
+	// Remove names the devices that leave the list. Their prekeys, queues and
+	// tokens go with them in the same transaction (§3.3).
+	Remove []uint16
+}
+
+// ApplyList applies a list change, or returns ErrConflict or ErrNotFound.
+func (s *Store) ApplyList(ctx context.Context, c *ListChange) error {
+	return s.inTx(ctx, func(tx pgx.Tx) error { return applyList(ctx, tx, c) })
+}
+
+func applyList(ctx context.Context, tx pgx.Tx, c *ListChange) error {
+	var aik []byte
+	var version uint32
+	err := tx.QueryRow(ctx, `SELECT aik, list_version FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
+		c.UserID).Scan(&aik, &version)
+	if err != nil {
+		return notFound(err)
+	}
+	if version != c.ExpectVersion || !bytes.Equal(aik, c.ExpectAIK) {
+		return ErrConflict
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE accounts SET list = $2, list_sig = $3, list_version = $4, next_device_id = $5, primary_device_id = $6
+		WHERE user_id = $1`,
+		c.UserID, c.List.Raw, c.List.Sig, c.List.Version, c.List.NextDeviceID, c.List.Primary); err != nil {
+		return err
+	}
+	for _, id := range c.Remove {
+		if _, err := tx.Exec(ctx, `DELETE FROM account_devices WHERE user_id = $1 AND device_id = $2`,
+			c.UserID, id); err != nil {
+			return err
+		}
+	}
+	for i := range c.Add {
+		if err := insertDevice(ctx, tx, c.UserID, &c.Add[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PutIntroToken replaces the intro token if ver follows the stored version. A
+// repeat of what is stored succeeds.
+func (s *Store) PutIntroToken(ctx context.Context, userID string, token []byte, ver uint32) error {
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		var cur []byte
+		var curVer uint32
+		if err := tx.QueryRow(ctx, `
+			SELECT intro_token, intro_token_ver FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
+			userID).Scan(&cur, &curVer); err != nil {
+			return notFound(err)
+		}
+		if ver == curVer && bytes.Equal(token, cur) {
+			return nil
+		}
+		if uint64(ver) != uint64(curVer)+1 {
+			return ErrConflict
+		}
+		_, err := tx.Exec(ctx, `UPDATE accounts SET intro_token = $2, intro_token_ver = $3 WHERE user_id = $1`,
+			userID, token, ver)
+		return err
+	})
+}
+
+// maxOldTokens bounds how many replaced contact tokens stay valid at once.
+// Somebody who rotates more often than this within the overlap cuts off the
+// contacts with the oldest tokens.
+const maxOldTokens = 16
+
+// PutContactToken replaces the contact token if ver follows the stored version.
+// The old one keeps working until overlapEnd, unless stopPrevious is set, which
+// ends the overlap of all earlier tokens and is allowed on a repeat too.
+func (s *Store) PutContactToken(ctx context.Context, userID string, hash []byte, ver uint32, stopPrevious bool, overlapEnd time.Time) error {
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		var cur []byte
+		var curVer uint32
+		if err := tx.QueryRow(ctx, `
+			SELECT contact_hash, contact_token_ver FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
+			userID).Scan(&cur, &curVer); err != nil {
+			return notFound(err)
+		}
+		repeat := ver == curVer && bytes.Equal(hash, cur)
+		if !repeat && uint64(ver) != uint64(curVer)+1 {
+			return ErrConflict
+		}
+		if !repeat {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO old_contact_tokens (user_id, ver, hash, valid_until) VALUES ($1,$2,$3,$4)`,
+				userID, curVer, cur, overlapEnd); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE accounts SET contact_hash = $2, contact_token_ver = $3 WHERE user_id = $1`,
+				userID, hash, ver); err != nil {
+				return err
+			}
+		}
+		oldest := int64(ver) - maxOldTokens
+		if stopPrevious {
+			oldest = int64(ver)
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM old_contact_tokens WHERE user_id = $1 AND ver < $2`, userID, oldest)
+		return err
+	})
+}
+
+// DeleteAccount removes an account and everything that belongs to it, reserves
+// its id for good and its username until holdUntil.
+func (s *Store) DeleteAccount(ctx context.Context, userID string, expectAIK []byte, statementTS int64, statement []byte, holdUntil time.Time) error {
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		var aik []byte
+		var username string
+		if err := tx.QueryRow(ctx, `SELECT aik, username FROM accounts WHERE user_id = $1 FOR UPDATE`,
+			userID).Scan(&aik, &username); err != nil {
+			return notFound(err)
+		}
+		if !bytes.Equal(aik, expectAIK) {
+			return ErrConflict
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM accounts WHERE user_id = $1`, userID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO deleted_accounts (user_id, statement_ts, statement) VALUES ($1,$2,$3)`,
+			userID, statementTS, statement); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO username_reservations (username, until) VALUES ($1, $2)
+			ON CONFLICT (username) DO UPDATE SET until = greatest(username_reservations.until, excluded.until)`,
+			username, holdUntil)
+		return err
+	})
+}
+
+// Deletion returns the signed deletion statement of an account id, or
+// ErrNotFound if no such account was deleted.
+func (s *Store) Deletion(ctx context.Context, userID string) (ts int64, statement []byte, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT statement_ts, statement FROM deleted_accounts WHERE user_id = $1`,
+		userID).Scan(&ts, &statement)
+	return ts, statement, notFound(err)
+}
+
+// ErrNoManifest means that a device exists but has not uploaded prekeys yet.
+var ErrNoManifest = errors.New("device has no manifest")
