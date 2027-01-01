@@ -220,6 +220,31 @@ type Restore struct {
 	SignedManifest
 }
 
+// Reset is POST /v2/account/reset (§3.6): the old key hands the account over to
+// a new one and to a single new device.
+type Reset struct {
+	V     string         `json:"v"`
+	Reset ResetStatement `json:"reset"`
+	SignedList
+	Record Bytes `json:"record"`
+	SignedManifest
+	IntroToken   Bytes `json:"intro_token"`
+	ContactToken struct {
+		Hash Bytes `json:"hash"`
+	} `json:"contact_token"`
+}
+
+// ResetDone is the response to a reset. The versions of the new tokens go on
+// from those of the old ones, which a fresh installation does not know.
+type ResetDone struct {
+	V               string `json:"v"`
+	IntroTokenVer   uint32 `json:"intro_token_ver"`
+	ContactTokenVer uint32 `json:"contact_token_ver"`
+}
+
+// ProtocolVersion implements Versioned.
+func (r *Reset) ProtocolVersion() string { return r.V }
+
 // DeleteStatement is the account key's word that the account is deleted (§3.7).
 type DeleteStatement struct {
 	TimestampMs uint64 `json:"timestamp"`

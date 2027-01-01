@@ -105,9 +105,16 @@ func (a *API) getAttachment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.Close()
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "no-store")
+	opaque(w)
 	http.ServeContent(w, r, "", time.Time{}, &moving{ReadSeeker: c, c: http.NewResponseController(w)})
+}
+
+// opaque marks the answer as bytes that are for an app and that no browser
+// should interpret or keep.
+func opaque(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
 }
 
 // moving extends the write deadline with every piece that is read for sending,

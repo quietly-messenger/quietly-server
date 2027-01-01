@@ -11,15 +11,23 @@ import (
 	"github.com/quietly-messenger/quietly-server/internal/wire"
 )
 
-// readJSON reads the body of a request that is not signed.
-func readJSON(w http.ResponseWriter, r *http.Request, dst wire.Versioned) error {
-	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+// readBody reads the body of a request that is not signed.
+func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			return wire.Errorf(wire.CodePayloadTooLarge, "request body too large")
+			return nil, wire.Errorf(wire.CodePayloadTooLarge, "request body too large")
 		}
-		return wire.Errorf(wire.CodeInvalidPayload, "could not read the request body")
+		return nil, wire.Errorf(wire.CodeInvalidPayload, "could not read the request body")
+	}
+	return b, nil
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, dst wire.Versioned) error {
+	b, err := readBody(w, r, maxBody)
+	if err != nil {
+		return err
 	}
 	return decode(b, dst)
 }
