@@ -302,7 +302,6 @@ func TestDeviceList(t *testing.T) {
 	next := a.Next(t, nil, p.Entry(true))
 	put(pc, next).Want(t, 403, wire.CodeForbidden)
 	put(p, stale).Want(t, 409, wire.CodeListConflict)
-	put(p, a.Next(t, func(l *account.List) { l.Version += 1000 }, p.Entry(true))).Want(t, 409, wire.CodeListConflict)
 	// The primary cannot hand its role over this way.
 	put(p, a.Next(t, nil, p.Entry(false), pc.Entry(true))).Want(t, 400, wire.CodeInvalidPayload)
 	// Nobody else's key will do.
@@ -324,7 +323,7 @@ func TestDeviceList(t *testing.T) {
 	put(p, a.Next(t, nil, p.Entry(true), again.Entry(false)), again.Rec).Want(t, 400, wire.CodeInvalidPayload)
 	put(p, a.Next(t, func(l *account.List) { l.NextDeviceID = 2 }, p.Entry(true))).Want(t, 400, wire.CodeInvalidPayload)
 	// After a restored backup the phone is further on than the server (§14.2).
-	put(p, a.Next(t, func(l *account.List) { l.Version += 999 }, p.Entry(true))).Want(t, 204, "")
+	put(p, a.Next(t, func(l *account.List) { l.Version += 1 << 31 }, p.Entry(true))).Want(t, 204, "")
 }
 
 func TestDeviceLimit(t *testing.T) {

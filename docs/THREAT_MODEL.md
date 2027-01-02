@@ -14,7 +14,7 @@ an operator must configure for the promises to hold.
 | Ratchet / session state | client devices | client key store (SQLCipher or Keystore equivalent — client-side work, not yet implemented) |
 | Queued message content | server DB, as ciphertext | E2EE; a server or DB compromise yields ciphertext and metadata, not plaintext |
 | Delivery tokens | server DB, **plaintext** | nothing at rest (§6); compromise ⇒ spam rights for every device, recovered by rotation |
-| History of account changes (user ids, usernames, device lists, keys, tokens, when each changed), deleted accounts included | journal file outside the DB, **plaintext**, 90 days by default | file permissions; lists and resets are signed, tokens are not, so whoever can write the file can replace delivery tokens when it is applied, but not take over an account |
+| History of account changes (user ids, usernames, device lists, keys, tokens, when each changed), deleted accounts included | journal file outside the DB, **plaintext**, 90 days by default | file permissions; lists, resets and deletions are signed, tokens are not, so whoever can write the file can replace delivery tokens when it is applied, but not take over an account |
 | Metadata (who↔whom, timing, sizes, IPs) | server DB + logs + operator infrastructure | minimized, **not** hidden (§17) |
 
 ## Adversaries

@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/quietly-messenger/quietly-server/internal/db"
@@ -21,10 +20,22 @@ const flushTimeout = 15 * time.Second
 // Journal moves entries from the database to the file.
 type Journal struct {
 	store *db.Store
-	mu    sync.Mutex // one writer
-	file  *file
-	// behind is set while changes wait because they could not be written.
-	behind atomic.Bool
+
+	mu   sync.Mutex // one writer
+	file *file
+	// unmarked are the ids of entries that are in the file, while the database
+	// does not know that yet.
+	unmarked map[int64]bool
+
+	nextMu sync.Mutex
+	next   *flush // the one that has not begun yet, or nil
+}
+
+// flush is one run of writing what waits. Everybody who came before it began
+// shares its result.
+type flush struct {
+	done chan struct{}
+	err  error
 }
 
 // stored is what the database remembers of the journal.
@@ -90,7 +101,7 @@ func Open(ctx context.Context, store *db.Store, path string, apply Apply) (*Jour
 	if err != nil {
 		return nil, err
 	}
-	j := &Journal{store: store, file: f}
+	j := &Journal{store: store, file: f, unmarked: map[int64]bool{}}
 	if err := j.start(ctx, at.Position, known, created, apply); err != nil {
 		f.close()
 		return nil, err
@@ -165,44 +176,67 @@ func (j *Journal) replay(ctx context.Context, after Position, apply Apply) error
 
 // Flush returns when every change that was committed before is in the file and
 // on disk. Until then nobody may be told that a change was accepted.
-func (j *Journal) Flush(ctx context.Context) (err error) {
+func (j *Journal) Flush(ctx context.Context) error {
+	j.nextMu.Lock()
+	f := j.next
+	if f != nil {
+		j.nextMu.Unlock()
+		<-f.done
+		return f.err
+	}
+	f = &flush{done: make(chan struct{})}
+	j.next = f
+	j.nextMu.Unlock()
+
+	defer close(f.done)
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	j.nextMu.Lock()
+	j.next = nil
+	j.nextMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
 	defer cancel()
-	defer func() { j.behind.Store(err != nil) }()
+	if f.err = j.write(ctx); f.err != nil {
+		f.err = fmt.Errorf("journal: %w", f.err)
+	}
+	return f.err
+}
+
+func (j *Journal) write(ctx context.Context) error {
 	waiting, err := j.store.JournalOutbox(ctx)
-	if err != nil {
-		return fmt.Errorf("journal: %w", err)
+	if err != nil || len(waiting) == 0 {
+		return err
 	}
-	if len(waiting) == 0 {
-		return nil // somebody else has written it
-	}
-	ids, entries := make([]int64, len(waiting)), make([][]byte, len(waiting))
+	ids := make([]int64, len(waiting))
+	var entries [][]byte
 	for i, w := range waiting {
-		ids[i], entries[i] = w.ID, w.Entry
+		ids[i] = w.ID
+		if !j.unmarked[w.ID] {
+			entries = append(entries, w.Entry)
+		}
 	}
 	if err := j.file.append(entries); err != nil {
-		return fmt.Errorf("journal: %w", err)
+		return err
+	}
+	for _, id := range ids {
+		j.unmarked[id] = true
 	}
 	pos, err := json.Marshal(j.file.last)
 	if err != nil {
 		return err
 	}
-	// If this fails, the entries are written once more, and applying one twice
-	// does nothing.
+	// If this fails and the server stops, the entries are written once more, and
+	// applying one twice does nothing.
 	if err := j.store.JournalWritten(ctx, ids, pos); err != nil {
-		return fmt.Errorf("journal: %w", err)
+		return err
 	}
+	clear(j.unmarked)
 	return nil
 }
 
 // Settle is Flush for somebody who only asks about an account: it does nothing
-// unless a change of that account could not be written before.
+// unless a change of that account waits.
 func (j *Journal) Settle(ctx context.Context, userID string) error {
-	if !j.behind.Load() {
-		return nil
-	}
 	if waits, err := j.store.JournalWaits(ctx, userID); err != nil || !waits {
 		return err
 	}

@@ -103,7 +103,7 @@ Signed by the primary. `records` holds one record for each device that is new in
 { "v": "quietly/2", "list": "…", "list_sig": "…", "records": [ "b64(3229)" ] }
 ```
 
-Errors: `forbidden` (not the primary), `list_conflict`, `device_limit_reached`, `suite_unsupported`, `signature_invalid`, `invalid_payload`. The primary device cannot hand over its role here; that is what a restore is for.
+Errors: `forbidden` (not the primary), `list_conflict`, `device_limit_reached`, `suite_unsupported`, `signature_invalid`, `invalid_payload`. The primary device cannot hand over its role here; that is what a restore is for. The version may be any number above the stored one. `rate_limited` after 100 lists of one device or 300 lists and restores under one account key in a day.
 
 ### `PUT /v2/devices/self/prekeys`
 
@@ -116,7 +116,7 @@ Errors: `forbidden` (not the primary), `list_conflict`, `device_limit_reached`, 
 { "v": "quietly/2", "hash": "b64(32)", "ver": 2, "stop_previous": false }
 ```
 
-Both tokens have versions, and the same rule holds for both: higher than the stored one by at most 1000, or a repeat of what is stored. Normally it is one higher. It may jump so that an account goes on after the operator had to restore a backup (§14.2). `stop_previous` is "stop now" of §11.1: it ends the overlap of all earlier contact tokens. It may also be set on a repeat of the current version. A replaced intro token stops working at once. A device can change each of them 100 times a day, and the device list as often; more gets `rate_limited`.
+Both tokens have versions, and the same rule holds for both: higher than the stored one by at most 1000, or a repeat of what is stored. Normally it is one higher. It may jump so that an account goes on after the operator had to restore a backup (§14.2). `stop_previous` is "stop now" of §11.1: it ends the overlap of all earlier contact tokens. It may also be set on a repeat of the current version. A replaced intro token stops working at once. A device can change each of them 100 times a day; more gets `rate_limited`.
 
 ### `GET /v2/account/state?start=N`
 
@@ -138,7 +138,21 @@ With the versions and hashes a device notices that the server went back to an ol
 
 `{ "v", "list", "list_sig" }` from a linked device. A fresh installation adds `record`, `manifest`, `manifest_sig` and `one_time_prekeys`, and signs with the key in `record`.
 
-If the list names more devices that the server does not know, `"records": [ "b64(3229)", … ]` has the record of each of them. That happens only after the server went back to an older state (§14.2). Those devices get `device_not_ready` until they upload prekeys.
+The device that signs the request has to be the primary of the list, and the old primary must not be in it. Repeating the same bytes succeeds. Errors: `list_conflict` (the account has another key or a newer list by now), `signature_invalid`, `invalid_payload`, `device_limit_reached`, `rate_limited` after 100 restores in a day.
+
+**Repairing an account after the server went back** to an older state (§14.2) is the same call with the current list, unchanged, and what the server lacks:
+
+```json
+{ "v": "quietly/2", "list": "…", "list_sig": "…", "records": [ "b64(3229)", … ],
+  "resets": [ { "statement": "b64(4018)", "sig": "b64(3373)" }, … ],
+  "intro_token": { "token": "b64(32)", "ver": 101 },
+  "contact_token": { "hash": "b64(32)", "ver": 102 } }
+```
+
+- `resets` are the statements that the server lacks, in order; the first one is signed by the account key that the server has. With them, `records` has the record of **every** device in the list, and both tokens are required and taken as they are. All devices of the old key go, and no version or device id is compared. `list_conflict` means that `resets` does not start at the key of the server: fetch the identity again.
+- Without `resets`, if the server has the same key and only another primary, `records` needs the devices that the server does not know. Others may come along. Tokens are ignored; send them with the calls above if the server has older ones.
+- `record` with a manifest is for a fresh installation. Here all records go into `records`, and every device then uploads a new manifest; until then it is `device_not_ready`.
+- A request has at most 256 KiB, which is room for about 20 statements.
 
 ### `POST /v2/account/reset`
 
@@ -153,7 +167,9 @@ Signed with the key in `record`, the record of the one new device.
 
 `200`: `{ "v", "intro_token_ver": 101, "contact_token_ver": 102 }`. The new key is inside the statement. The server gives the new tokens versions that are 100 higher than the stored ones, because a fresh installation may not know the old ones. Earlier contact tokens stop working at once, without overlap. The wake token and the push endpoint went with the old devices. Repeating the same bytes succeeds.
 
-Errors: `list_conflict` (the account has another key or list by now), `signature_invalid`, `invalid_payload` (also for a key that the account had before), `forbidden` after 256 resets, `suite_unsupported`.
+Version and device ids in the list are not compared with the stored ones. The one device of the list signs the request.
+
+Errors: `list_conflict` (the account has another key by now), `signature_invalid`, `invalid_payload` (also for a key that the account had before), `forbidden` after 256 resets, `suite_unsupported`.
 
 ### `DELETE /v2/account`
 

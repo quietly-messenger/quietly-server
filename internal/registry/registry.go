@@ -109,8 +109,8 @@ func (s *Service) changed(userID string, version uint32, removed []uint16) {
 // verifyError turns an error of the account package into a protocol error.
 func verifyError(err error, what string) error {
 	switch {
-	case errors.Is(err, account.ErrListOlder), errors.Is(err, account.ErrListJump):
-		return wire.Errorf(wire.CodeListConflict, "the version must follow the stored one")
+	case errors.Is(err, account.ErrListOlder):
+		return wire.Errorf(wire.CodeListConflict, "the version must be higher than the stored one")
 	case errors.Is(err, account.ErrSuite):
 		return wire.Errorf(wire.CodeSuiteUnsupported, "%s: suite not supported", what)
 	case errors.Is(err, account.ErrSignature):
@@ -185,18 +185,27 @@ func (s *Service) load(ctx context.Context, userID string) (*stored, error) {
 	return &stored{Identity: id, list: l}, nil
 }
 
+// expect makes c a change from cur to next. With a new account key, all devices
+// of the old one go, also one whose id comes back.
+func (a *stored) expect(c *db.ListChange, next *account.List) {
+	c.UserID, c.ExpectAIK, c.ExpectVersion = a.UserID, a.AIK, a.List.Version
+	c.Remove = a.list.Removed(next)
+	if c.NewIdentity != nil {
+		c.Remove = a.list.Removed(&account.List{})
+	}
+}
+
 // apply stores a list that was checked against cur. It fails if somebody else
 // changed the account in the meantime.
-func (s *Service) apply(ctx context.Context, cur *stored, next *account.List, c *db.ListChange) error {
-	c.UserID, c.ExpectAIK, c.ExpectVersion = cur.UserID, cur.AIK, cur.List.Version
-	c.Remove = cur.list.Removed(next)
+func (s *Service) apply(ctx context.Context, cur *stored, next *account.List, c *db.ListChange, ch *change) error {
+	cur.expect(c, next)
 	err := s.store.ApplyList(ctx, c)
+	if err == nil {
+		s.changed(cur.UserID, c.List.Version, c.Remove)
+	}
+	err = s.done(ctx, ch, err)
 	if errors.Is(err, db.ErrConflict) || errors.Is(err, db.ErrNotFound) {
 		return wire.Errorf(wire.CodeListConflict, "the account changed meanwhile")
 	}
-	if err != nil {
-		return err
-	}
-	s.changed(cur.UserID, c.List.Version, c.Remove)
-	return s.settled(ctx)
+	return err
 }

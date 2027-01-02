@@ -55,7 +55,7 @@ There is no command to read, reset or take over an account. The server cannot do
 The server writes every accepted change of an account (registration, device list, restore, reset, deletion, tokens) into a file outside the database, `accounts.jsonl`, before it tells the app that the change was accepted. When it starts on a database that is older than the file, it checks the signatures of what is missing and applies it, before it accepts requests. So a restored backup does not bring back devices and account keys that were replaced since.
 
 - **A write that fails** gives the app an error, and the app repeats the change. So a full or missing journal disk stops registrations and changes of accounts. Messages go on. Once the disk has room again, the server writes what is missing by itself.
-- **Entries are kept for 90 days** (`JOURNAL_KEEP_DAYS`). That has to be longer than the age of the oldest backup that you would restore. Once a day at most, older ones are dropped, and for that the disk needs room for a second copy. Watch its size: a registration takes about 12 kB, a device list 10 to 30 kB. An account can change its list and each of its tokens 100 times a day.
+- **Entries are kept for 90 days** (`JOURNAL_KEEP_DAYS`). That has to be longer than the age of the oldest backup that you would restore. Once a day at most, older ones are dropped, and for that the disk needs room for a second copy. Watch its size: a registration takes about 12 kB, a device list 10 to 30 kB. An account can change its list 300 times a day, so about 8 MB a day is the most that one account can add.
 - **What is in it:** user ids, usernames, public keys, device lists, intro tokens, hashes of contact tokens, and when each change was made. No messages, no addresses, no invites. Accounts that were deleted stay in it until the time is over. Treat it like a database backup.
 - **Copy it** as often as you like while the server runs. A copy may end in the middle of a line.
 - **One server process** uses it, and the file `accounts.jsonl.lock` beside it makes sure of that. Do not edit it: every line carries a checksum over all before it.
@@ -67,7 +67,14 @@ docker compose run --rm --no-deps server admin journal forget
 docker compose up -d
 ```
 
-If the message says that the file is **damaged** and names a line, keep the file under another name, and put the intact lines before that one in its place with the same owner: `head -n <line - 1> accounts.jsonl.damaged > accounts.jsonl`. Then run the two commands above. Changes after that line are still in the database, unless you have just restored a backup.
+If the message says that the file is **damaged** and names a line, keep a copy and go on with the intact lines before that one. In the directory of the journal:
+
+```
+cp -p accounts.jsonl accounts.jsonl.damaged
+head -n <line - 1> accounts.jsonl.damaged > accounts.jsonl
+```
+
+If the first line itself is not valid, move the file away instead. Then run the two commands above. Changes after that line are still in the database, unless you have just restored a backup.
 
 After both, and after the server ran with `JOURNAL_FILE=off`, **make a new backup of the database**. The journal lacks something now, so older backups can no longer be restored without loss.
 
@@ -100,9 +107,9 @@ Some things come back or are lost even so:
 
 **Without the journal** an old backup can lock people out:
 
-- Devices that somebody removed, for instance because they were stolen, are back until the account's main phone has been online. It repairs its account by itself: it sends its resets and its device list again.
+- Devices that somebody removed, for instance because they were stolen, are back until the account's main phone has been online. It repairs its account by itself: it sends what the server lacks.
 - Accounts that were deleted are back, and usually nobody has a key any more to delete them.
-- **Lost for good** are accounts that were registered after the backup, and accounts that were reset after it and whose main phone is gone. Their owners have to register again under another name.
+- **Lost for good** are accounts that were registered after the backup, and accounts that were reset after it and have no device left. Their owners have to register again under another name.
 
 Tell people to open the app on their phone, and to look through their devices.
 

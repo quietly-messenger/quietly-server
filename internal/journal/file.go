@@ -70,6 +70,7 @@ type file struct {
 	// renamed is set while the directory is not synced after prune put a new
 	// file in place. Until then a crash could bring the old one back.
 	renamed bool
+	syncDir func(string) error // replaced in tests
 	// broken is set if a failed write could not be undone.
 	broken error
 }
@@ -93,6 +94,10 @@ func openFile(path string) (j *file, created bool, err error) {
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return nil, false, fmt.Errorf("another process uses the journal: %w", err)
 	}
+	// What a crash left of prune.
+	if err := os.Remove(path + newSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		id := make([]byte, 16)
 		_, _ = rand.Read(id) // never fails (crypto/rand)
@@ -101,18 +106,18 @@ func openFile(path string) (j *file, created bool, err error) {
 			return nil, false, err
 		}
 		_ = f.Close()
-		if err := syncDir(filepath.Dir(path)); err != nil {
-			return nil, false, err
-		}
 		created = true
 	} else if err != nil {
+		return nil, false, err
+	}
+	if err := syncDir(filepath.Dir(path)); err != nil {
 		return nil, false, err
 	}
 	f, err := os.OpenFile(path, os.O_RDWR, 0o600) //nolint:gosec // the operator's path
 	if err != nil {
 		return nil, false, err
 	}
-	j = &file{path: path, lock: lock, f: f}
+	j = &file{path: path, lock: lock, f: f, syncDir: syncDir}
 	if err := j.load(); err != nil {
 		_ = f.Close()
 		return nil, false, err
@@ -120,11 +125,13 @@ func openFile(path string) (j *file, created bool, err error) {
 	return j, created, nil
 }
 
+const newSuffix = ".new"
+
 // writeFile puts a journal with a header and the given lines in the place of
 // what is there, or changes nothing. It returns the new file, open. The caller
 // syncs the directory.
 func writeFile(path string, start Position, lines func(io.Writer) error) (f *os.File, err error) {
-	tmp, err := os.OpenFile(path+".new", os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600) //nolint:gosec // the operator's path
+	tmp, err := os.OpenFile(path+newSuffix, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600) //nolint:gosec // the operator's path
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +187,7 @@ func (j *file) scan(fn func(l *line, raw []byte) error) (start, end Position, si
 	raw, err := r.ReadBytes('\n')
 	var h header
 	if err != nil || json.Unmarshal(raw, &h) != nil || h.Version != 1 || h.ID == "" {
-		return start, end, 0, fmt.Errorf("%w: %s has no valid first line", ErrDamaged, j.path)
+		return start, end, 0, fmt.Errorf("%w: %s has no valid first line (docs/OPERATING.md says what to do)", ErrDamaged, j.path)
 	}
 	start, end, size = h.Position, h.Position, int64(len(raw))
 	for {
@@ -248,7 +255,7 @@ func (j *file) ready() error {
 	if j.broken != nil || !j.renamed {
 		return j.broken
 	}
-	if err := syncDir(filepath.Dir(j.path)); err != nil {
+	if err := j.syncDir(filepath.Dir(j.path)); err != nil {
 		return err
 	}
 	j.renamed = false
@@ -258,7 +265,7 @@ func (j *file) ready() error {
 // append writes entries and returns when they are on disk. If that fails,
 // nothing of them is in the file.
 func (j *file) append(entries [][]byte) error {
-	if err := j.ready(); err != nil {
+	if err := j.ready(); err != nil || len(entries) == 0 {
 		return err
 	}
 	var out bytes.Buffer
@@ -283,7 +290,7 @@ func (j *file) append(entries [][]byte) error {
 		return err
 	}
 	j.last, j.size = last, j.size+int64(out.Len())
-	if j.oldest == 0 && len(entries) > 0 {
+	if j.oldest == 0 {
 		j.oldest = (&line{Entry: entries[0]}).at()
 	}
 	return nil

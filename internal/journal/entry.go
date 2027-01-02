@@ -14,8 +14,8 @@ import (
 // The kinds of changes.
 const (
 	Register = "register"
-	List     = "list" // also a restore with the recovery code
-	Reset    = "reset"
+	List     = "list"  // also a restore with the recovery code
+	Reset    = "reset" // also a restore that brought statements along
 	Delete   = "delete"
 	Intro    = "intro"
 	Contact  = "contact"
@@ -29,14 +29,18 @@ type Entry struct {
 	At     int64  `json:"at"` // Unix milliseconds
 	UserID string `json:"user_id"`
 
+	// Key is the SHA-256 of the account key under which a list or a token was
+	// changed. Versions say what is newer only under one key.
+	Key wire.Bytes `json:"key,omitempty"`
+
 	AIK     wire.Bytes   `json:"aik,omitempty"`     // register
 	List    wire.Bytes   `json:"list,omitempty"`    // register, list, reset
 	ListSig wire.Bytes   `json:"sig,omitempty"`     //
 	Records []wire.Bytes `json:"records,omitempty"` // of the devices in the list
 
-	// The identity-reset or the account-delete statement. For the second, only
-	// its time and signature are needed.
-	Statement    wire.Bytes `json:"statement,omitempty"`
+	Resets []wire.ResetStatement `json:"resets,omitempty"`
+
+	// The time and signature of the account-delete statement.
 	StatementSig wire.Bytes `json:"statement_sig,omitempty"`
 	StatementTS  uint64     `json:"statement_ts,omitempty"`
 

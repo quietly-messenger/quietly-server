@@ -9,11 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/quietly-messenger/quietly-crypto/account"
 
 	"github.com/quietly-messenger/quietly-server/internal/journal"
 	"github.com/quietly-messenger/quietly-server/internal/settings"
@@ -272,6 +271,7 @@ func TestChangeThatIsNotInTheJournal(t *testing.T) {
 			return fresh.Call(http.MethodPut, "/v2/account/contact-token", &wire.PutContactToken{V: wire.Version, Hash: testkit.Hash(d.Acc.Contact), Ver: 102})
 		}, 204},
 	} {
+		n := lines(t, s.Journal())
 		repair := journalFails(t, s)
 		for _, r := range []*testkit.Response{c.call(), c.call(), c.d.Call(http.MethodGet, "/v2/account/state", nil), identity(c.d)} {
 			if r.Status != 500 {
@@ -279,15 +279,12 @@ func TestChangeThatIsNotInTheJournal(t *testing.T) {
 			}
 		}
 		repair()
-		n := lines(t, s.Journal())
-		c.call().Want(t, c.want, "")
-		if waits := s.Count(t, `SELECT count(*) FROM journal_outbox`); waits != 0 || lines(t, s.Journal()) <= n {
-			t.Errorf("%s: %d entries wait after the repeat", c.name, waits)
-		}
-		n = lines(t, s.Journal())
-		c.call().Want(t, c.want, "")
-		if got := lines(t, s.Journal()); got != n {
-			t.Errorf("%s: a repeat made %d entries", c.name, got-n)
+		for range 2 {
+			c.call().Want(t, c.want, "")
+			waits := s.Count(t, `SELECT count(*) FROM journal_outbox`)
+			if got := lines(t, s.Journal()); waits != 0 || got != n+1 {
+				t.Errorf("%s: %d entries wait, and %d are in the file", c.name, waits, got-n)
+			}
 		}
 		state(t, c.d)
 	}
@@ -350,6 +347,63 @@ func TestChangesAreLimited(t *testing.T) {
 	// The PC cannot keep the phone from removing it.
 	token(d).Want(t, 204, "")
 	put(d.Acc.Next(t, nil, d.Entry(true))).Want(t, 204, "")
+}
+
+// New devices do not bring a new allowance.
+func TestListsOfAnAccountAreLimited(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	d := testkit.Register(t, s.URL, "alice")
+	a := d.Acc
+	n := 0
+	for {
+		l := a.Next(t, nil, d.Entry(true))
+		r := d.Call(http.MethodPut, "/v2/device-list", &wire.PutDeviceList{V: wire.Version, SignedList: l})
+		if r.Status == 204 {
+			a.Accept(t, l)
+			n++
+			continue
+		}
+		r.Want(t, 429, wire.CodeRateLimited)
+		next := testkit.NewDevice(t, s.URL, a, a.List.NextDeviceID)
+		body := restoreBody(a.Next(t, nil, next.Entry(true)))
+		body.Record, body.SignedManifest = next.Rec, next.Manifest(1)
+		if r = next.Call(http.MethodPost, "/v2/account/restore", body); r.Status == 429 {
+			break
+		}
+		r.Want(t, 204, "")
+		a.Accept(t, body.SignedList)
+		d = next
+		n++
+	}
+	if n != 300 || lines(t, s.Journal()) != 301 {
+		t.Errorf("%d changes, %d entries", n, lines(t, s.Journal()))
+	}
+	// A reset is the way out for the owner, whoever used the allowance up.
+	_, key := newCode(t)
+	fresh, in := prepareReset(t, a, s.URL, key)
+	sendReset(fresh, in).Want(t, 200, "")
+	l := fresh.Acc.Next(t, nil, fresh.Entry(true))
+	fresh.Call(http.MethodPut, "/v2/device-list", &wire.PutDeviceList{V: wire.Version, SignedList: l}).Want(t, 204, "")
+}
+
+// What was not stored is not charged.
+func TestFailedChangesAreNotCharged(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	d := testkit.Register(t, s.URL, "alice")
+	in := &wire.PutContactToken{V: wire.Version, Hash: testkit.Random(32), Ver: 2}
+	s.Exec(t, `ALTER TABLE journal_outbox ADD CONSTRAINT no CHECK (false)`)
+	for range 101 {
+		d.Call(http.MethodPut, "/v2/account/contact-token", in).Want(t, 500, wire.CodeInternalError)
+	}
+	s.Exec(t, `ALTER TABLE journal_outbox DROP CONSTRAINT no`)
+	for ver := uint32(2); ver < 102; ver++ {
+		in.Hash, in.Ver = testkit.Random(32), ver
+		d.Call(http.MethodPut, "/v2/account/contact-token", in).Want(t, 204, "")
+	}
+	in.Hash, in.Ver = testkit.Random(32), 102
+	d.Call(http.MethodPut, "/v2/account/contact-token", in).Want(t, 429, wire.CodeRateLimited)
 }
 
 // The server stopped after the commit and before it wrote to the file.
@@ -418,22 +472,23 @@ func TestForgedJournalEntries(t *testing.T) {
 	l := thief.Acc.Next(t, nil, thief.Entry(true))
 	id := d.Acc.ID.String()
 	for _, e := range []*journal.Entry{
-		{Type: journal.List, UserID: id, List: l.List, ListSig: l.Sig},
+		{Type: journal.List, UserID: id, Key: testkit.Hash(d.Acc.AIK.PublicKey()), List: l.List, ListSig: l.Sig},
+		{Type: journal.List, UserID: id, Key: testkit.Hash(thief.Acc.AIK.PublicKey()), List: l.List, ListSig: l.Sig},
 		{
 			Type: journal.Reset, UserID: id, List: forged.List, ListSig: forged.SignedList.Sig, Records: []wire.Bytes{forged.Record},
-			Statement: forged.Reset.Statement, StatementSig: testkit.Random(len(forged.Reset.Sig)),
+			Resets:     []wire.ResetStatement{{Statement: forged.Reset.Statement, Sig: testkit.Random(len(forged.Reset.Sig))}},
 			IntroToken: testkit.Random(32), IntroVer: 2, ContactHash: testkit.Random(32), ContactVer: 2,
 		},
 		{Type: journal.Delete, UserID: id, StatementTS: 1, StatementSig: testkit.Random(len(l.Sig))},
 		{Type: journal.Register, UserID: testkitUser(t, s), AIK: d.Acc.AIK.PublicKey(), List: d.Acc.RawList, ListSig: d.Acc.ListSig, Records: []wire.Bytes{d.Rec}},
-		{Type: journal.Intro, UserID: id, IntroToken: testkit.Random(32), IntroVer: 5000},
+		{Type: journal.Intro, UserID: id, Key: testkit.Hash(d.Acc.AIK.PublicKey()), IntroToken: testkit.Random(32), IntroVer: 5000},
 		{Type: journal.List, UserID: "../x"},
 		{Type: "x", UserID: id},
 		// These are not signed, and must not stop the server either.
 		{Type: journal.Intro, UserID: id, IntroVer: 2},
 		{Type: journal.Contact, UserID: id, ContactVer: 2},
-		{Type: journal.Contact, UserID: id, ContactVer: 2, ContactHash: testkit.Random(32), Until: math.MaxInt64},
-		{Type: journal.Contact, UserID: id, ContactVer: 2, ContactHash: testkit.Random(32), Until: math.MinInt64},
+		{Type: journal.Contact, UserID: id, Key: testkit.Hash(d.Acc.AIK.PublicKey()), ContactVer: 2, ContactHash: testkit.Random(32), Until: math.MaxInt64},
+		{Type: journal.Contact, UserID: id, Key: testkit.Hash(d.Acc.AIK.PublicKey()), ContactVer: 2, ContactHash: testkit.Random(32), Until: math.MinInt64},
 		{Type: journal.List, UserID: id},
 		{Type: journal.Reset, UserID: id},
 	} {
@@ -447,7 +502,7 @@ func TestForgedJournalEntries(t *testing.T) {
 	s.Exec(t, `DELETE FROM server_settings WHERE name = 'journal_position'`)
 	restart(t, s)
 	got := state(t, d)
-	if got.ListVersion != want.ListVersion || got.IntroTokenVer != 1 || !bytes.Equal(got.AccountFP, want.AccountFP) {
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("%+v, want %+v", got, want)
 	}
 	if n := s.Count(t, `SELECT count(*) FROM accounts`); n != 1 {
@@ -462,54 +517,11 @@ func testkitUser(t *testing.T, s *testkit.Server) string {
 	return d.Acc.ID.String()
 }
 
-// Without a journal, the phone repairs its account itself: it repeats the reset
-// that the server lacks and then sends its current list (§14.2).
-func TestAccountRepairsItself(t *testing.T) {
-	t.Parallel()
-	s := testkit.Start(t, func(c *settings.Settings) { c.JournalFile = "" })
-	first := testkit.Register(t, s.URL, "alice")
-	restore := s.Backup(t)
-
-	_, key := newCode(t)
-	phone, reset := prepareReset(t, first.Acc, s.URL, key)
-	sendReset(phone, reset).Want(t, 200, "")
-	resetState := state(t, phone)
-	if resetState.IntroTokenVer != 101 {
-		t.Fatalf("%+v", resetState)
+func remove(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
 	}
-	// The next phone takes over with the code, as a fresh installation does:
-	// 100 versions and ids further (§3.5). Then it links a PC.
-	a := phone.Acc
-	next := testkit.NewDevice(t, s.URL, a, a.List.NextDeviceID+99)
-	body := restoreBody(a.Next(t, func(l *account.List) { l.Version += 99; l.NextDeviceID = next.ID + 1 }, next.Entry(true)))
-	body.Record, body.SignedManifest = next.Rec, next.Manifest(1)
-	next.Call(http.MethodPost, "/v2/account/restore", body).Want(t, 204, "")
-	a.Accept(t, body.SignedList)
-	pc := testkit.NewDevice(t, s.URL, a, next.ID+1)
-	l := a.Next(t, nil, next.Entry(true), pc.Entry(false))
-	next.Call(http.MethodPut, "/v2/device-list", &wire.PutDeviceList{V: wire.Version, SignedList: l, Records: []wire.Bytes{pc.Rec}}).Want(t, 204, "")
-	a.Accept(t, l)
-	want := state(t, next)
-
-	restore()
-	restart(t, s)
-	if r := next.Call(http.MethodGet, "/v2/account/state", nil); r.Status == 200 {
-		t.Fatal("the backup knows the new phone")
-	}
-	sendReset(phone, reset).Want(t, 200, "")
-	heal := restoreBody(l)
-	heal.Record, heal.SignedManifest = next.Rec, next.Manifest(1)
-	next.Call(http.MethodPost, "/v2/account/restore", heal).Want(t, 400, wire.CodeInvalidPayload) // no record of the PC
-	heal.Records = []wire.Bytes{pc.Rec}
-	next.Call(http.MethodPost, "/v2/account/restore", heal).Want(t, 204, "")
-	next.Call(http.MethodPost, "/v2/account/restore", heal).Want(t, 204, "")
-	got := state(t, next)
-	if got.ListVersion != want.ListVersion || !bytes.Equal(got.ListHash, want.ListHash) || !bytes.Equal(got.AccountFP, want.AccountFP) || got.ManifestID != 2 {
-		t.Errorf("%+v, want %+v", got, want)
-	}
-	if st := state(t, pc); st.ManifestID != 0 {
-		t.Errorf("the PC: %+v", st)
-	}
-	pc.Call(http.MethodPut, "/v2/devices/self/prekeys", &wire.PutPrekeys{V: wire.Version, SignedManifest: pc.Manifest(1)}).Want(t, 204, "")
-	first.Call(http.MethodGet, "/v2/account/state", nil).Want(t, 403, wire.CodeDeviceRevoked)
 }
+
+func itoa(id uint16) string { return strconv.Itoa(int(id)) }

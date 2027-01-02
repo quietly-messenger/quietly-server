@@ -230,9 +230,28 @@ type Restore struct {
 	V string `json:"v"`
 	SignedList
 	Record Bytes `json:"record,omitempty"`
-	// Records are those of other devices in the list that the server lacks.
+	// Records are those of devices in the list that the server lacks. With
+	// Resets they are those of all devices in the list.
 	Records []Bytes `json:"records,omitempty"`
 	SignedManifest
+
+	// Resets are the statements that the server lacks, because it was set back
+	// to an older state (§14.2). Both tokens come with them.
+	Resets       []ResetStatement `json:"resets,omitempty"`
+	IntroToken   *IntroToken      `json:"intro_token,omitempty"`
+	ContactToken *ContactToken    `json:"contact_token,omitempty"`
+}
+
+// IntroToken is an intro token with its version.
+type IntroToken struct {
+	Token Bytes  `json:"token"`
+	Ver   uint32 `json:"ver"`
+}
+
+// ContactToken is the hash of a contact token with its version.
+type ContactToken struct {
+	Hash Bytes  `json:"hash"`
+	Ver  uint32 `json:"ver"`
 }
 
 // Reset is POST /v2/account/reset (§3.6): the old key hands the account over to

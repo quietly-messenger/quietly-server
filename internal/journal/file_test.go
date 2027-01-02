@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -81,6 +82,13 @@ func TestDamagedJournalIsRefused(t *testing.T) {
 	} {
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
+		}
+		if name == "missing entry" || name == "changed entry" {
+			// The guide says to keep the lines before this one.
+			const want = "line 3 "
+			if _, _, err := openFile(path); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %v does not name %s", name, err, want)
+			}
 		}
 		if f, _, err := openFile(path); !errors.Is(err, ErrDamaged) {
 			t.Errorf("%s: %v", name, err)
@@ -159,13 +167,24 @@ func TestPruneThatCouldNotSync(t *testing.T) {
 	if there, err := os.Stat(path); err != nil || !os.SameFile(here, there) {
 		t.Fatal("the open file is not the one with the name")
 	}
-	f.renamed, f.path = true, filepath.Join(t.TempDir(), "gone", "journal")
-	if err := f.append([][]byte{entryAt(10)}); err == nil {
+	works := f.syncDir
+	f.syncDir = func(string) error { return errors.New("no") }
+	if err := f.append([][]byte{entryAt(20 * pruneStep)}); err != nil {
+		t.Fatal("the directory is synced already", err)
+	}
+	if err := f.prune(19 * pruneStep); err == nil {
+		t.Fatal("no error from prune")
+	}
+	if err := f.append([][]byte{entryAt(21 * pruneStep)}); err == nil {
 		t.Fatal("written before the directory was synced")
 	}
-	f.path = path
-	if err := f.append([][]byte{entryAt(10)}); err != nil || f.renamed {
+	f.syncDir = works
+	if err := f.append([][]byte{entryAt(21 * pruneStep)}); err != nil {
 		t.Fatal(err)
+	}
+	f.close()
+	if got := times(t, open(t, path)); len(got) != 2 {
+		t.Fatalf("after reopening: %v", got)
 	}
 }
 

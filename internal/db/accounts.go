@@ -121,7 +121,7 @@ func (s *Store) CreateAccount(ctx context.Context, a *Account, d *NewDevice, inv
 		if err := insertDevice(ctx, tx, a.UserID, d); err != nil {
 			return err
 		}
-		return note(ctx, tx, a.UserID, entry)
+		return note(ctx, tx, a.UserID, a.AIK, entry)
 	})
 }
 
@@ -238,21 +238,20 @@ type ListChange struct {
 	// Remove names the devices that leave the list. Their prekeys, queues and
 	// tokens go with them in the same transaction (§3.3).
 	Remove []uint16
-	// NewIdentity is set for an identity reset (§3.6).
+	// NewIdentity is set if the account key changes (§3.6, §14.2).
 	NewIdentity *NewIdentity
 	// Entry is for the journal.
 	Entry Entry
 }
 
-// NewIdentity replaces the account key and both delivery tokens. The versions
-// of the tokens go on counting.
+// NewIdentity replaces the account key and both delivery tokens.
 type NewIdentity struct {
 	AIK         []byte
-	Reset       Reset
+	Resets      []Reset // from the stored key to AIK
 	IntroToken  []byte
 	ContactHash []byte
 
-	// Set by ApplyList, unless they are given.
+	// If these are 0, ApplyList sets them to versions after the stored ones.
 	IntroTokenVer   uint32
 	ContactTokenVer uint32
 }
@@ -263,7 +262,7 @@ func (s *Store) ApplyList(ctx context.Context, c *ListChange) error {
 		if err := applyList(ctx, tx, c); err != nil {
 			return err
 		}
-		return note(ctx, tx, c.UserID, c.Entry)
+		return note(ctx, tx, c.UserID, c.ExpectAIK, c.Entry)
 	})
 }
 
@@ -309,8 +308,8 @@ const resetJump = 100
 func replaceIdentity(ctx context.Context, tx pgx.Tx, userID string, n *NewIdentity) error {
 	if err := tx.QueryRow(ctx, `
 		UPDATE accounts SET aik = $2,
-			intro_token = $3, intro_token_ver = LEAST(GREATEST(intro_token_ver + $5, $6), 4294967295),
-			contact_hash = $4, contact_token_ver = LEAST(GREATEST(contact_token_ver + $5, $7), 4294967295)
+			intro_token = $3, intro_token_ver = COALESCE(NULLIF($6, 0), LEAST(intro_token_ver + $5, 4294967295)),
+			contact_hash = $4, contact_token_ver = COALESCE(NULLIF($7, 0), LEAST(contact_token_ver + $5, 4294967295))
 		WHERE user_id = $1 RETURNING intro_token_ver, contact_token_ver`,
 		userID, n.AIK, n.IntroToken, n.ContactHash, resetJump, int64(n.IntroTokenVer), int64(n.ContactTokenVer)).Scan(&n.IntroTokenVer, &n.ContactTokenVer); err != nil {
 		return err
@@ -319,31 +318,35 @@ func replaceIdentity(ctx context.Context, tx pgx.Tx, userID string, n *NewIdenti
 	if _, err := tx.Exec(ctx, `DELETE FROM old_contact_tokens WHERE user_id = $1`, userID); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO identity_resets (user_id, seq, statement, sig)
-		SELECT $1, count(*) + 1, $2, $3 FROM identity_resets WHERE user_id = $1`,
-		userID, n.Reset.Statement, n.Reset.Sig)
-	return err
+	for _, r := range n.Resets {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO identity_resets (user_id, seq, statement, sig)
+			SELECT $1, count(*) + 1, $2, $3 FROM identity_resets WHERE user_id = $1`,
+			userID, r.Statement, r.Sig); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// MaxVersionJump is how much higher than the stored one a version may be. It is
-// more than 1 so that an account goes on after an older database was restored
-// (§3.3, §11.1).
-const MaxVersionJump = 1000
+// maxTokenJump is how much higher than the stored one the version of a token may
+// be. It is more than 1 so that an account goes on after an older database was
+// restored (§11.1).
+const maxTokenJump = 1000
 
 func follows(ver, stored uint32) bool {
-	return ver > stored && uint64(ver) <= uint64(stored)+MaxVersionJump
+	return ver > stored && uint64(ver) <= uint64(stored)+maxTokenJump
 }
 
 // PutIntroToken replaces the intro token if ver follows the stored version. A
 // repeat of what is stored succeeds. Device 0 stands for the journal.
 func (s *Store) PutIntroToken(ctx context.Context, k DeviceKey, token []byte, ver uint32, entry Entry) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
-		var cur []byte
+		var cur, aik []byte
 		var curVer uint32
 		if err := tx.QueryRow(ctx, `
-			SELECT intro_token, intro_token_ver FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
-			k.UserID).Scan(&cur, &curVer); err != nil {
+			SELECT intro_token, intro_token_ver, aik FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
+			k.UserID).Scan(&cur, &curVer, &aik); err != nil {
 			return notFound(err)
 		}
 		if err := stillListed(ctx, tx, k); err != nil {
@@ -359,7 +362,7 @@ func (s *Store) PutIntroToken(ctx context.Context, k DeviceKey, token []byte, ve
 			k.UserID, token, ver); err != nil {
 			return err
 		}
-		return note(ctx, tx, k.UserID, entry)
+		return note(ctx, tx, k.UserID, aik, entry)
 	})
 }
 
@@ -387,11 +390,11 @@ const maxOldTokens = 16
 // ends the overlap of all earlier tokens and is allowed on a repeat too.
 func (s *Store) PutContactToken(ctx context.Context, k DeviceKey, hash []byte, ver uint32, stopPrevious bool, overlapEnd time.Time, entry Entry) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
-		var cur []byte
+		var cur, aik []byte
 		var curVer uint32
 		if err := tx.QueryRow(ctx, `
-			SELECT contact_hash, contact_token_ver FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
-			k.UserID).Scan(&cur, &curVer); err != nil {
+			SELECT contact_hash, contact_token_ver, aik FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
+			k.UserID).Scan(&cur, &curVer, &aik); err != nil {
 			return notFound(err)
 		}
 		if err := stillListed(ctx, tx, k); err != nil {
@@ -425,7 +428,7 @@ func (s *Store) PutContactToken(ctx context.Context, k DeviceKey, hash []byte, v
 		if repeat && tag.RowsAffected() == 0 {
 			return nil // nothing has changed
 		}
-		return note(ctx, tx, k.UserID, entry)
+		return note(ctx, tx, k.UserID, aik, entry)
 	})
 }
 
@@ -474,7 +477,7 @@ func (s *Store) DeleteAccount(ctx context.Context, userID string, by uint16, exp
 		if err != nil {
 			return err
 		}
-		return note(ctx, tx, userID, entry)
+		return note(ctx, tx, userID, aik, entry)
 	})
 	return devices, err
 }

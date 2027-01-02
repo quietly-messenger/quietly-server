@@ -7,18 +7,18 @@ import (
 )
 
 // Entry makes the journal entry for a change. It is asked inside the
-// transaction, when everything about the change is known. An error undoes the
-// change. A nil Entry, or nothing in the result, means that there is none.
-type Entry func() ([]byte, error)
+// transaction, when everything about the change is known. aik is the account
+// key under which it was made. An error undoes the change. A nil Entry, or nothing in the result, means that there is none.
+type Entry func(aik []byte) ([]byte, error)
 
 // note stores the entry of a change, to be committed together with it. It has
 // to be the last statement: then the entries of an account have the order of
 // its changes, because the account row is locked.
-func note(ctx context.Context, tx pgx.Tx, userID string, e Entry) error {
+func note(ctx context.Context, tx pgx.Tx, userID string, aik []byte, e Entry) error {
 	if e == nil {
 		return nil
 	}
-	b, err := e()
+	b, err := e(aik)
 	if err != nil || b == nil {
 		return err
 	}
