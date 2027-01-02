@@ -42,6 +42,18 @@ func violated(err error, constraint string) bool {
 	return errors.As(err, &pg) && pg.Code == "23505" && pg.ConstraintName == constraint
 }
 
+// Expected reports whether err is an answer of this package, after which
+// nothing was changed. After any other error a transaction may have taken
+// effect.
+func Expected(err error) bool {
+	for _, e := range []error{ErrNotFound, ErrConflict, ErrQuota, ErrIncomplete} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
+}
+
 // notFound turns pgx's "no rows" into ErrNotFound.
 func notFound(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {

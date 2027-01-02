@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -97,9 +98,9 @@ type Error struct {
 	Message string
 	// RetryAfter is sent as the Retry-After header when it is positive.
 	RetryAfter time.Duration
-	// Deleted is the owner's signed statement when the account of the calling
-	// device was deleted (§3.7).
-	Deleted *AccountDeleted
+	// DeletedUser is set when the account of the calling device was deleted. The
+	// answer then carries the owner's signed statement (§3.7).
+	DeletedUser string
 }
 
 func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
@@ -130,14 +131,46 @@ type errorBody struct {
 	Deleted *AccountDeleted `json:"account_deleted,omitempty"`
 }
 
-// WriteJSON writes v with the given status. Nothing the server answers may be
-// stored by a cache: responses hold tokens, challenges and identities.
+// WriteJSON writes v with the given status.
 func WriteJSON(w http.ResponseWriter, status int, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		b = nil // our own types always encode
+	}
+	WriteEncoded(w, status, b)
+}
+
+// WriteEncoded writes JSON with the given status. Nothing the server answers
+// may be stored by a cache: responses hold tokens, challenges and identities.
+func WriteEncoded(w http.ResponseWriter, status int, b []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	// An answer with messages has several megabytes, and a slow phone needs more
+	// time for it than the server gives by default. It has to keep reading, and
+	// at a rate that bounds how long the answer stays in memory.
+	c := http.NewResponseController(w)
+	end := time.Now().Add(answerTime + time.Duration(len(b))*time.Second/answerRate)
+	for piece := range slices.Chunk(b, pieceSize) {
+		if len(b) > pieceSize {
+			next := time.Now().Add(pieceTime)
+			if next.After(end) {
+				next = end
+			}
+			_ = c.SetWriteDeadline(next)
+		}
+		if _, err := w.Write(piece); err != nil {
+			return
+		}
+	}
 }
+
+const (
+	pieceSize  = 64 << 10
+	pieceTime  = 30 * time.Second
+	answerTime = 30 * time.Second
+	answerRate = 16 << 10 // bytes per second that a client has to manage
+)
 
 // WriteError writes err as the JSON error body. Anything that is not an *Error
 // becomes an internal_error without details.
@@ -150,5 +183,11 @@ func WriteError(w http.ResponseWriter, err error) {
 		secs := int((e.RetryAfter + time.Second - 1) / time.Second)
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 	}
-	WriteJSON(w, e.Code.Status(), errorBody{V: Version, Code: e.Code, Message: e.Message, Deleted: e.Deleted})
+	WriteJSON(w, e.Code.Status(), e.Body(nil))
+}
+
+// Body returns the JSON body for e. deleted goes along if the account of the
+// calling device was deleted.
+func (e *Error) Body(deleted *AccountDeleted) any {
+	return errorBody{V: Version, Code: e.Code, Message: e.Message, Deleted: deleted}
 }

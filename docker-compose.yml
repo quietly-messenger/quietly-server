@@ -41,6 +41,8 @@ services:
       args:
         COMPONENT: server
     restart: unless-stopped
+    # Requests and clean-up get time to end.
+    stop_grace_period: 45s
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -83,7 +85,9 @@ services:
       - ${TLS_DIR:-./tls}:/etc/quietly/tls:ro
       - attachments:/var/lib/quietly/attachments
     ports:
-      - "${SERVER_PORT:-8080}:8080"
+      # Only this machine, where the TLS proxy is. SERVER_PORT=8080 opens it to
+      # everybody, which is right only if the server does TLS itself.
+      - "${SERVER_PORT:-127.0.0.1:8080}:8080"
 
 volumes:
   postgres_data:

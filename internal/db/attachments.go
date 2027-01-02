@@ -29,8 +29,9 @@ type Attachment struct {
 const alive = `(CASE WHEN complete THEN expires_at ELSE upload_until END) > `
 
 // CreateAttachment stores a new object if its recipient has fewer than
-// maxOpen unfinished ones and maxLive allows for its size.
-func (s *Store) CreateAttachment(ctx context.Context, a *Attachment, now, uploadUntil, expires time.Time, maxOpen int, maxLive int64) error {
+// maxOpen unfinished ones and maxLive allows for its size. An unfinished
+// one counts only if a part came after activeSince.
+func (s *Store) CreateAttachment(ctx context.Context, a *Attachment, now, uploadUntil, activeSince, expires time.Time, maxOpen int, maxLive int64) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
 		// Uploads for one recipient are admitted one after the other.
 		var id string
@@ -41,16 +42,16 @@ func (s *Store) CreateAttachment(ctx context.Context, a *Attachment, now, upload
 		var open int
 		var live int64
 		if err := tx.QueryRow(ctx, `
-			SELECT count(*) FILTER (WHERE NOT complete), COALESCE(sum(stored), 0)
-			FROM attachments WHERE user_id = $1 AND `+alive+`$2`, a.UserID, now).Scan(&open, &live); err != nil {
+			SELECT count(*) FILTER (WHERE NOT complete AND touched_at > $3), COALESCE(sum(stored), 0)
+			FROM attachments WHERE user_id = $1 AND `+alive+`$2`, a.UserID, now, activeSince).Scan(&open, &live); err != nil {
 			return err
 		}
 		if open >= maxOpen || live+a.Size > maxLive {
 			return ErrQuota
 		}
 		_, err := tx.Exec(ctx, `
-			INSERT INTO attachments (id_hash, user_id, size, write_hash, upload_until, expires_at)
-			VALUES ($1,$2,$3,$4,$5,$6)`, a.IDHash, a.UserID, a.Size, a.WriteHash, uploadUntil, expires)
+			INSERT INTO attachments (id_hash, user_id, size, write_hash, upload_until, expires_at, touched_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)`, a.IDHash, a.UserID, a.Size, a.WriteHash, uploadUntil, expires, now)
 		return err
 	})
 }
@@ -83,7 +84,8 @@ func (s *Store) AttachmentParts(ctx context.Context, idHash []byte) ([]int, erro
 
 // StorePart records a part of n bytes. place moves the finished file to where
 // it belongs; it runs under a lock on the object, so that a part never changes
-// an object that is complete. It returns how many bytes are stored in addition.
+// an object that is complete. Parts for one recipient have to come one after
+// the other, or together they may exceed maxLive. It returns how many bytes are stored in addition.
 func (s *Store) StorePart(ctx context.Context, idHash []byte, part int, n, maxLive int64, now time.Time, place func() error) (added int64, err error) {
 	err = s.inTx(ctx, func(tx pgx.Tx) error {
 		a, err := scanAttachment(tx.QueryRow(ctx, `
@@ -110,7 +112,8 @@ func (s *Store) StorePart(ctx context.Context, idHash []byte, part int, n, maxLi
 			if live+n > maxLive {
 				return ErrQuota
 			}
-			if _, err := tx.Exec(ctx, `UPDATE attachments SET stored = stored + $2 WHERE id_hash = $1`, idHash, n); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE attachments SET stored = stored + $2, touched_at = $3 WHERE id_hash = $1`,
+				idHash, n, now); err != nil {
 				return err
 			}
 			added = n
@@ -145,11 +148,13 @@ func (s *Store) CompleteAttachment(ctx context.Context, idHash []byte, parts int
 	})
 }
 
-// DeadAttachments returns objects that have expired or were given up.
-func (s *Store) DeadAttachments(ctx context.Context, now time.Time, limit int) ([][]byte, error) {
+// DeadAttachments returns objects that have expired or were given up, in the
+// order of their hashes and after the one given.
+func (s *Store) DeadAttachments(ctx context.Context, now time.Time, after []byte, limit int) ([][]byte, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id_hash FROM attachments
-		WHERE expires_at <= $1 OR (NOT complete AND upload_until <= $1) LIMIT $2`, now, limit)
+		WHERE (expires_at <= $1 OR (NOT complete AND upload_until <= $1)) AND id_hash > COALESCE($3, ''::bytea)
+		ORDER BY id_hash LIMIT $2`, now, limit, after)
 	if err != nil {
 		return nil, err
 	}
@@ -182,8 +187,12 @@ func (s *Store) AttachmentBytes(ctx context.Context) (n int64, err error) {
 	return n, err
 }
 
-// KnownAttachment reports whether an object has a row, dead or alive.
-func (s *Store) KnownAttachment(ctx context.Context, idHash []byte) (ok bool, err error) {
-	err = s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM attachments WHERE id_hash = $1)`, idHash).Scan(&ok)
-	return ok, err
+// UnknownAttachments returns those of the hashes that have no row.
+func (s *Store) UnknownAttachments(ctx context.Context, hashes [][]byte) ([][]byte, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT h FROM unnest($1::bytea[]) h WHERE NOT EXISTS (SELECT 1 FROM attachments WHERE id_hash = h)`, hashes)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[[]byte])
 }

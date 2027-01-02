@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -49,6 +50,15 @@ type Target struct {
 	Endpoint string
 	P256DH   []byte
 	Auth     []byte
+}
+
+// Host names the push provider, for limits.
+func (t *Target) Host() string {
+	u, err := url.Parse(t.Endpoint)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
 }
 
 // Check validates a subscription before it is stored.
@@ -209,6 +219,19 @@ func encrypt(t *Target, plaintext []byte, padding int, as *ecdh.PrivateKey, salt
 	return gcm.Seal(out, nonce, plain, nil), nil
 }
 
+// origin writes the origin of a URL as browsers do (RFC 6454): lower case, and
+// without the default port.
+func origin(u *url.URL) string {
+	h := strings.ToLower(u.Host)
+	switch u.Scheme {
+	case "https":
+		h = strings.TrimSuffix(h, ":443")
+	case "http":
+		h = strings.TrimSuffix(h, ":80")
+	}
+	return u.Scheme + "://" + h
+}
+
 // token returns the Authorization header for an endpoint (RFC 8292).
 func (s *Sender) token(endpoint string, now time.Time) (string, error) {
 	u, err := url.Parse(endpoint)
@@ -216,7 +239,7 @@ func (s *Sender) token(endpoint string, now time.Time) (string, error) {
 		return "", errors.New("invalid push endpoint")
 	}
 	claims, err := json.Marshal(map[string]any{
-		"aud": u.Scheme + "://" + u.Host,
+		"aud": origin(u),
 		"exp": now.Add(12 * time.Hour).Unix(),
 		"sub": s.contact,
 	})

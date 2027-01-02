@@ -10,11 +10,11 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"os"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,7 +25,18 @@ import (
 	"github.com/quietly-messenger/quietly-server/internal/wire"
 )
 
-const keySize = 32 // of ids, write keys and hashes
+const (
+	keySize = 32 // of ids, write keys and hashes
+
+	// idleCounts is how long an unfinished upload takes one of the recipient's
+	// places after its last part. Otherwise a few requests would block them for
+	// a day. It can still be continued after that.
+	idleCounts = 30 * time.Minute
+
+	// storeTimeout bounds a write to the database that does not end with the
+	// request.
+	storeTimeout = 10 * time.Second
+)
 
 // Config holds the parameters of §17 that matter here.
 type Config struct {
@@ -51,8 +62,11 @@ type Service struct {
 	bytes *quota.Counter
 	addrs quota.Addresses
 	open  openUploads
-	used  atomic.Int64 // bytes stored by the whole server
-	now   func() time.Time
+	room  room
+	// recipients keeps parts for one recipient in line before they take a
+	// connection to the database. Several may share a lock.
+	recipients [64]sync.Mutex
+	now        func() time.Time
 }
 
 // New opens the directory and counts what is stored.
@@ -62,12 +76,98 @@ func New(ctx context.Context, store *db.Store, cfg Config, gate Gate) (*Service,
 		return nil, fmt.Errorf("attachment directory: %w", err)
 	}
 	s := &Service{store: store, files: f, cfg: cfg, gate: gate, bytes: quota.NewCounter(24 * time.Hour), now: time.Now}
-	used, err := store.AttachmentBytes(ctx)
-	if err != nil {
+	if err := s.recount(ctx); err != nil {
 		return nil, err
 	}
-	s.used.Store(used)
 	return s, nil
+}
+
+// room is what the attachments of the whole server take up.
+type room struct {
+	mu       sync.Mutex
+	stored   int64 // as in the database
+	reserved int64 // for parts that are coming in
+
+	// changing is held for reading while a change of the database is under way
+	// that stored does not show yet.
+	changing sync.RWMutex
+}
+
+func (r *room) reserve(n, limit int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stored+r.reserved+n > limit {
+		return false
+	}
+	r.reserved += n
+	return true
+}
+
+func (r *room) release(n int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reserved -= n
+}
+
+func (r *room) add(n int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stored += n
+}
+
+func (r *room) fits(n, limit int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stored+r.reserved+n <= limit
+}
+
+// recount reads from the database what is stored.
+func (s *Service) recount(ctx context.Context) error {
+	s.room.changing.Lock()
+	defer s.room.changing.Unlock()
+	stored, err := s.store.AttachmentBytes(ctx)
+	if err != nil {
+		return err
+	}
+	s.room.mu.Lock()
+	defer s.room.mu.Unlock()
+	s.room.stored = stored
+	return nil
+}
+
+// change runs a transaction that changes how much is stored by the number that
+// it returns. It goes on if the client hangs up, because nobody would know then
+// whether it took effect. If that is unknown all the same, it is counted anew.
+func (s *Service) change(ctx context.Context, fn func(context.Context) (int64, error)) error {
+	ctx = context.WithoutCancel(ctx)
+	err := s.changeCounted(ctx, fn)
+	if err != nil && !db.Expected(err) && !noSpace(err) {
+		ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+		defer cancel()
+		if err := s.recount(ctx); err != nil {
+			slog.Warn("count the attachments", "error", err) // the next clean-up does
+		}
+	}
+	return err
+}
+
+func (s *Service) changeCounted(ctx context.Context, fn func(context.Context) (int64, error)) error {
+	s.room.changing.RLock()
+	defer s.room.changing.RUnlock()
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	n, err := fn(ctx)
+	if err == nil {
+		s.room.add(n)
+	}
+	return err
+}
+
+// recipient returns the lock for changes of a recipient's objects.
+func (s *Service) recipient(userID string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(userID))
+	return &s.recipients[h.Sum32()%uint32(len(s.recipients))]
 }
 
 func notFound() error { return wire.Errorf(wire.CodeNotFound, "no such attachment") }
@@ -91,7 +191,7 @@ func (s *Service) Create(ctx context.Context, addr string, token []byte, in *wir
 		return nil, err
 	}
 	now := s.now()
-	if s.used.Load()+in.Size > s.cfg.TotalBytes {
+	if !s.room.fits(in.Size, s.cfg.TotalBytes) {
 		return nil, storageFull()
 	}
 	// Say so now and not after half of the upload.
@@ -109,7 +209,7 @@ func (s *Service) Create(ctx context.Context, addr string, token []byte, in *wir
 	expires := now.Add(s.cfg.TTL)
 	err := s.store.CreateAttachment(ctx, &db.Attachment{
 		IDHash: hash[:], UserID: in.Recipient, Size: in.Size, WriteHash: in.WriteHash,
-	}, now, now.Add(s.cfg.UnfinishedTTL), expires, s.cfg.MaxOpen, s.cfg.StoredBytes)
+	}, now, now.Add(s.cfg.UnfinishedTTL), now.Add(-idleCounts), expires, s.cfg.MaxOpen, s.cfg.StoredBytes)
 	if err != nil {
 		s.open.done(string(hash[:]))
 	}
@@ -130,8 +230,8 @@ func (s *Service) Create(ctx context.Context, addr string, token []byte, in *wir
 func (s *Service) charges(now time.Time, userID, addr string) []quota.Charge {
 	return []quota.Charge{
 		{Key: userID, Limit: s.cfg.DayBytes},
-		{Key: s.addrs.Key(now, userID, addr), Limit: quota.Share(s.cfg.DayBytes)},
-		{Key: s.addrs.Key(now, "", addr), Limit: s.cfg.AddrDayBytes},
+		s.addrs.Charge(now, userID, addr, quota.Share(s.cfg.DayBytes)),
+		s.addrs.Charge(now, "", addr, s.cfg.AddrDayBytes),
 	}
 }
 
@@ -180,26 +280,27 @@ func (s *Service) PutPart(ctx context.Context, addr string, h Handle, part, leng
 		return wire.Errorf(wire.CodeInvalidPayload, "part %d has %d bytes", part, n)
 	}
 	now := s.now()
-	if s.used.Load()+n > s.cfg.TotalBytes {
-		return storageFull()
-	}
-	// The whole part counts from the start, however slowly it comes in and
-	// whether or not it is ever finished.
-	if !s.bytes.Take(now, n, s.charges(now, a.UserID, addr)...) {
+	// Room is reserved before the bytes come, so that parts arriving at the same
+	// time cannot exceed the limits together. What does not come is given back.
+	charges := s.charges(now, a.UserID, addr)
+	if !s.bytes.Take(now, n, charges...) {
 		return wire.RateLimited(time.Hour, "too many bytes for this recipient today")
 	}
+	if !s.room.reserve(n, s.cfg.TotalBytes) {
+		s.bytes.Return(s.now(), now, n, charges...)
+		return storageFull()
+	}
+	defer s.room.release(n)
 	start()
-	tmp, err := s.files.receive(body, n)
+	tmp, got, err := s.files.receive(body, n)
 	if err != nil {
+		s.bytes.Return(s.now(), now, n-min(got, n), charges...)
 		return receiveError(err, part, n)
 	}
 	// Gone if the part was placed.
 	defer func() { _ = os.Remove(tmp) }()
 
-	added, err := s.store.StorePart(ctx, a.IDHash, int(part), n, s.cfg.StoredBytes, s.now(), func() error {
-		return s.files.place(tmp, a.IDHash, int(part))
-	})
-	s.used.Add(added)
+	err = s.storePart(ctx, a, part, n, tmp)
 	switch {
 	case errors.Is(err, db.ErrNotFound):
 		return notFound()
@@ -211,6 +312,17 @@ func (s *Service) PutPart(ctx context.Context, addr string, h Handle, part, leng
 		return storageFull()
 	}
 	return err
+}
+
+func (s *Service) storePart(ctx context.Context, a *db.Attachment, part, n int64, tmp string) error {
+	lock := s.recipient(a.UserID)
+	lock.Lock()
+	defer lock.Unlock()
+	return s.change(ctx, func(ctx context.Context) (int64, error) {
+		return s.store.StorePart(ctx, a.IDHash, int(part), n, s.cfg.StoredBytes, s.now(), func() error {
+			return s.files.place(tmp, a.IDHash, int(part))
+		})
+	})
 }
 
 func completed() error {
@@ -288,14 +400,16 @@ func (s *Service) Delete(ctx context.Context, h Handle) error {
 }
 
 func (s *Service) remove(ctx context.Context, idHash []byte) error {
-	freed, err := s.store.RemoveAttachment(ctx, idHash, func() error { return s.files.remove(idHash) })
+	err := s.change(ctx, func(ctx context.Context) (int64, error) {
+		freed, err := s.store.RemoveAttachment(ctx, idHash, func() error { return s.files.remove(idHash) })
+		return -freed, err
+	})
 	if errors.Is(err, db.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	s.used.Add(-freed)
 	s.open.done(string(idHash))
 	return nil
 }
@@ -327,43 +441,40 @@ func (s *Service) Open(ctx context.Context, id []byte) (*Content, error) {
 // Sweep removes the files of objects that the database does not know, as after
 // a crash or when an older backup of the database was restored.
 func (s *Service) Sweep(ctx context.Context) error {
-	return s.files.each(func(hash []byte) error {
+	return s.files.each(500, func(hashes [][]byte) error {
 		// An object has its row before it has files.
-		known, err := s.store.KnownAttachment(ctx, hash)
-		if err != nil || known {
-			return err
+		unknown, err := s.store.UnknownAttachments(ctx, hashes)
+		for _, h := range unknown {
+			if err := s.files.remove(h); err != nil {
+				slog.Warn("remove a stray attachment", "error", err)
+			}
 		}
-		return s.files.remove(hash)
+		return err
 	})
 }
 
 // Cleanup removes expired and abandoned objects.
 func (s *Service) Cleanup(ctx context.Context) error {
 	const batch = 100
+	var last []byte
 	for {
-		dead, err := s.store.DeadAttachments(ctx, s.now(), batch)
+		dead, err := s.store.DeadAttachments(ctx, s.now(), last, batch)
 		if err != nil {
 			return err
 		}
-		failed := 0
 		for _, h := range dead {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if err := s.remove(ctx, h); err != nil {
-				if ctx.Err() != nil {
-					return err
-				}
-				failed++
 				slog.Warn("remove an expired attachment", "error", err)
 			}
 		}
-		if len(dead) < batch || failed > 0 {
-			break
+		if len(dead) < batch {
+			return s.recount(ctx)
 		}
+		last = dead[batch-1]
 	}
-	used, err := s.store.AttachmentBytes(ctx)
-	if err == nil {
-		s.used.Store(used)
-	}
-	return err
 }
 
 // openUploads counts unfinished uploads per source, in memory, so that one

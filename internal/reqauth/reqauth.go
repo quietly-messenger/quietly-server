@@ -29,6 +29,7 @@ type Caller struct {
 // Devices is the lookup that authentication needs.
 type Devices interface {
 	DeviceForAuth(ctx context.Context, userID string, deviceID uint16) (d *db.AuthDevice, removed bool, err error)
+	Deleted(ctx context.Context, userID string) (bool, error)
 	Deletion(ctx context.Context, userID string) (*db.Deletion, error)
 }
 
@@ -108,8 +109,8 @@ func (a *Auth) Read(r *http.Request) (*Request, error) {
 	if q.sig, err = wire.DecodeBytes(sig); err != nil || len(q.sig) != account.SignatureSize {
 		return nil, wire.Errorf(wire.CodeSignatureMissing, "malformed X-Quietly-Signature")
 	}
-	if d := a.now().Sub(time.UnixMilli(q.signed.TimestampMS)); d > a.skew || d < -a.skew {
-		return nil, wire.Errorf(wire.CodeTimestampOutOfWindow, "timestamp outside window")
+	if err := a.checkTime(q); err != nil {
+		return nil, err
 	}
 	// The name is part of what was signed. Accepting any name would let another
 	// server pass on requests that were meant for it.
@@ -117,6 +118,13 @@ func (a *Auth) Read(r *http.Request) (*Request, error) {
 		return nil, wire.Errorf(wire.CodeSignatureInvalid, "this server does not answer to this host name")
 	}
 	return q, nil
+}
+
+func (a *Auth) checkTime(q *Request) error {
+	if d := a.now().Sub(time.UnixMilli(q.signed.TimestampMS)); d > a.skew || d < -a.skew {
+		return wire.Errorf(wire.CodeTimestampOutOfWindow, "timestamp outside window")
+	}
+	return nil
 }
 
 // ReadBody reads the body of r into q.
@@ -133,11 +141,26 @@ func (q *Request) ReadBody(w http.ResponseWriter, r *http.Request, limit int64) 
 	return nil
 }
 
-// Verify checks the signature of q under dsk and then records the nonce. The
-// nonce is recorded only for authentic requests (v1 §5.3).
-func (a *Auth) Verify(q *Request, dsk []byte) error {
+// VerifyKey checks the signature of q under a key that came with the request
+// itself. Anybody can make such a key and name any account with it, so the
+// nonce is not recorded: that would let strangers use up the room of a device.
+// The caller needs another reason why a repeat does no harm.
+func (a *Auth) VerifyKey(q *Request, dsk []byte) error {
+	// Again, because reading the body may have taken a while.
+	if err := a.checkTime(q); err != nil {
+		return err
+	}
 	if err := q.signed.Verify(dsk, q.sig); err != nil {
 		return wire.Errorf(wire.CodeSignatureInvalid, "signature does not verify")
+	}
+	return nil
+}
+
+// Verify checks the signature of q under dsk, the stored key of the device that
+// q names, and then records the nonce (v1 §5.3).
+func (a *Auth) Verify(q *Request, dsk []byte) error {
+	if err := a.VerifyKey(q, dsk); err != nil {
+		return err
 	}
 	device := q.UserID + "." + strconv.Itoa(int(q.DeviceID))
 	switch a.nonces.add(a.now(), device, q.signed.Nonce) {
@@ -190,22 +213,34 @@ func (a *Auth) lookup(ctx context.Context, q *Request) (*db.AuthDevice, error) {
 	// The account may have been deleted. Its other devices get the signed
 	// statement along, because they do not take this server's word for it
 	// (§3.7).
-	gone, err := a.devices.Deletion(ctx, q.UserID)
-	if err == nil {
-		e := wire.Errorf(wire.CodeDeviceRevoked, "account deleted")
-		e.Deleted = &wire.AccountDeleted{
-			DeleteStatement: wire.DeleteStatement{TimestampMs: uint64(gone.TS), Sig: gone.Statement},
-			Resets:          []wire.ResetStatement{},
-		}
-		for _, r := range gone.Resets {
-			e.Deleted.Resets = append(e.Deleted.Resets, wire.ResetStatement{Statement: r.Statement, Sig: r.Sig})
-		}
-		return nil, e
-	}
-	if !db.IsMissing(err) {
+	gone, err := a.devices.Deleted(ctx, q.UserID)
+	if err != nil {
 		return nil, err
 	}
+	if gone {
+		e := wire.Errorf(wire.CodeDeviceRevoked, "account deleted")
+		e.DeletedUser = q.UserID
+		return nil, e
+	}
 	return nil, wire.Errorf(wire.CodeDeviceUnknown, "device unknown")
+}
+
+// Deletion returns what the other devices of a deleted account need to believe
+// it. It can take megabytes, and nobody has proved anything at this point, so
+// the caller has to meter it.
+func (a *Auth) Deletion(ctx context.Context, userID string) (*wire.AccountDeleted, error) {
+	gone, err := a.devices.Deletion(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	out := &wire.AccountDeleted{
+		DeleteStatement: wire.DeleteStatement{TimestampMs: uint64(gone.TS), Sig: gone.Statement},
+		Resets:          []wire.ResetStatement{},
+	}
+	for _, r := range gone.Resets {
+		out.Resets = append(out.Resets, wire.ResetStatement{Statement: r.Statement, Sig: r.Sig})
+	}
+	return out, nil
 }
 
 var errDevice = errors.New("malformed device")

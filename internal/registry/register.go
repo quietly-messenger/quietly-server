@@ -133,10 +133,12 @@ func (s *Service) checkNewAccount(q *reqauth.Request, in *wire.CreateAccount) (*
 	}, nil
 }
 
-// verifyAs checks that the request itself was signed by dev and names it.
+// verifyAs checks that the request itself was signed by dev and names it. The
+// key came with the request. A repeat does nothing: a registration needs a fresh
+// proof of work, a restore and a reset the next list version.
 func (s *Service) verifyAs(q *reqauth.Request, dev *account.Device) error {
 	if q.UserID != dev.UserID.String() || q.DeviceID != dev.DeviceID {
 		return wire.Errorf(wire.CodeSignatureInvalid, "X-Quietly-Device names another device")
 	}
-	return s.auth.Verify(q, dev.DSK)
+	return s.auth.VerifyKey(q, dev.DSK)
 }

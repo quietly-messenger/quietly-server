@@ -169,17 +169,28 @@ type Identity struct {
 
 // IdentityByID returns an identity by account id.
 func (s *Store) IdentityByID(ctx context.Context, userID string) (*Identity, error) {
-	return s.identity(ctx, `user_id = $1`, userID)
+	return s.identity(ctx, `user_id = $1`, userID, true)
+}
+
+// AccountWithDevices is IdentityByID without the history of account keys, which
+// can be long.
+func (s *Store) AccountWithDevices(ctx context.Context, userID string) (*Identity, error) {
+	return s.identity(ctx, `user_id = $1`, userID, false)
+}
+
+// ResetHistory returns the history of account keys, oldest first.
+func (s *Store) ResetHistory(ctx context.Context, userID string) ([]Reset, error) {
+	return resets(ctx, s.pool, userID)
 }
 
 // IdentityByUsername returns an identity by username.
 func (s *Store) IdentityByUsername(ctx context.Context, username string) (*Identity, error) {
-	return s.identity(ctx, `username = $1`, username)
+	return s.identity(ctx, `username = $1`, username, true)
 }
 
 // identity reads the account, its devices and its resets from one snapshot, so
 // that the records always match the list.
-func (s *Store) identity(ctx context.Context, where, arg string) (*Identity, error) {
+func (s *Store) identity(ctx context.Context, where, arg string, withResets bool) (*Identity, error) {
 	var out Identity
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},
 		func(tx pgx.Tx) error {
@@ -201,7 +212,9 @@ func (s *Store) identity(ctx context.Context, where, arg string) (*Identity, err
 			if err != nil {
 				return err
 			}
-			out.Resets, err = resets(ctx, tx, a.UserID)
+			if withResets {
+				out.Resets, err = resets(ctx, tx, a.UserID)
+			}
 			return err
 		})
 	if err != nil {
@@ -300,14 +313,17 @@ func replaceIdentity(ctx context.Context, tx pgx.Tx, userID string, n *NewIdenti
 
 // PutIntroToken replaces the intro token if ver follows the stored version. A
 // repeat of what is stored succeeds.
-func (s *Store) PutIntroToken(ctx context.Context, userID string, token []byte, ver uint32) error {
+func (s *Store) PutIntroToken(ctx context.Context, k DeviceKey, token []byte, ver uint32) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
 		var cur []byte
 		var curVer uint32
 		if err := tx.QueryRow(ctx, `
 			SELECT intro_token, intro_token_ver FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
-			userID).Scan(&cur, &curVer); err != nil {
+			k.UserID).Scan(&cur, &curVer); err != nil {
 			return notFound(err)
+		}
+		if err := stillListed(ctx, tx, k); err != nil {
+			return err
 		}
 		if ver == curVer && bytes.Equal(token, cur) {
 			return nil
@@ -316,9 +332,18 @@ func (s *Store) PutIntroToken(ctx context.Context, userID string, token []byte, 
 			return ErrConflict
 		}
 		_, err := tx.Exec(ctx, `UPDATE accounts SET intro_token = $2, intro_token_ver = $3 WHERE user_id = $1`,
-			userID, token, ver)
+			k.UserID, token, ver)
 		return err
 	})
+}
+
+// stillListed returns ErrNotFound if the device was removed after its request
+// was authenticated. The account row has to be locked: a change of the list
+// takes that lock, so the answer stays true until the end of the transaction.
+func stillListed(ctx context.Context, tx pgx.Tx, k DeviceKey) error {
+	var one int
+	return notFound(tx.QueryRow(ctx, `SELECT 1 FROM account_devices WHERE user_id = $1 AND device_id = $2`,
+		k.UserID, k.DeviceID).Scan(&one))
 }
 
 // maxOldTokens bounds how many replaced contact tokens stay valid at once.
@@ -329,14 +354,17 @@ const maxOldTokens = 16
 // PutContactToken replaces the contact token if ver follows the stored version.
 // The old one keeps working until overlapEnd, unless stopPrevious is set, which
 // ends the overlap of all earlier tokens and is allowed on a repeat too.
-func (s *Store) PutContactToken(ctx context.Context, userID string, hash []byte, ver uint32, stopPrevious bool, overlapEnd time.Time) error {
+func (s *Store) PutContactToken(ctx context.Context, k DeviceKey, hash []byte, ver uint32, stopPrevious bool, overlapEnd time.Time) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
 		var cur []byte
 		var curVer uint32
 		if err := tx.QueryRow(ctx, `
 			SELECT contact_hash, contact_token_ver FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
-			userID).Scan(&cur, &curVer); err != nil {
+			k.UserID).Scan(&cur, &curVer); err != nil {
 			return notFound(err)
+		}
+		if err := stillListed(ctx, tx, k); err != nil {
+			return err
 		}
 		repeat := ver == curVer && bytes.Equal(hash, cur)
 		if !repeat && uint64(ver) != uint64(curVer)+1 {
@@ -345,11 +373,11 @@ func (s *Store) PutContactToken(ctx context.Context, userID string, hash []byte,
 		if !repeat {
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO old_contact_tokens (user_id, ver, hash, valid_until) VALUES ($1,$2,$3,$4)`,
-				userID, curVer, cur, overlapEnd); err != nil {
+				k.UserID, curVer, cur, overlapEnd); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE accounts SET contact_hash = $2, contact_token_ver = $3 WHERE user_id = $1`,
-				userID, hash, ver); err != nil {
+				k.UserID, hash, ver); err != nil {
 				return err
 			}
 		}
@@ -357,15 +385,16 @@ func (s *Store) PutContactToken(ctx context.Context, userID string, hash []byte,
 		if stopPrevious {
 			oldest = int64(ver)
 		}
-		_, err := tx.Exec(ctx, `DELETE FROM old_contact_tokens WHERE user_id = $1 AND ver < $2`, userID, oldest)
+		_, err := tx.Exec(ctx, `DELETE FROM old_contact_tokens WHERE user_id = $1 AND ver < $2`, k.UserID, oldest)
 		return err
 	})
 }
 
 // DeleteAccount removes an account and everything that belongs to it, reserves
-// its id for good and its username until holdUntil.
-func (s *Store) DeleteAccount(ctx context.Context, userID string, expectAIK []byte, statementTS int64, statement []byte, holdUntil time.Time) error {
-	return s.inTx(ctx, func(tx pgx.Tx) error {
+// its id for good and its username until holdUntil. by is the device that asks. It returns the devices that
+// the account had.
+func (s *Store) DeleteAccount(ctx context.Context, userID string, by uint16, expectAIK []byte, statementTS int64, statement []byte, holdUntil time.Time) (devices []uint16, err error) {
+	err = s.inTx(ctx, func(tx pgx.Tx) error {
 		var aik []byte
 		var username string
 		if err := tx.QueryRow(ctx, `SELECT aik, username FROM accounts WHERE user_id = $1 FOR UPDATE`,
@@ -375,12 +404,22 @@ func (s *Store) DeleteAccount(ctx context.Context, userID string, expectAIK []by
 		if !bytes.Equal(aik, expectAIK) {
 			return ErrConflict
 		}
+		if err := stillListed(ctx, tx, DeviceKey{UserID: userID, DeviceID: by}); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT device_id FROM account_devices WHERE user_id = $1`, userID)
+		if err != nil {
+			return err
+		}
+		if devices, err = pgx.CollectRows(rows, pgx.RowTo[uint16]); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM accounts WHERE user_id = $1`, userID); err != nil {
 			return err
 		}
 		// The files go with the next clean-up; until then nobody can read them.
 		if _, err := tx.Exec(ctx, `
-			UPDATE attachments SET upload_until = now() - interval '1 second', expires_at = now() - interval '1 second'
+			UPDATE attachments SET upload_until = 'epoch', expires_at = 'epoch'
 			WHERE user_id = $1`, userID); err != nil {
 			return err
 		}
@@ -389,12 +428,13 @@ func (s *Store) DeleteAccount(ctx context.Context, userID string, expectAIK []by
 			userID, statementTS, statement); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `
+		_, err = tx.Exec(ctx, `
 			INSERT INTO username_reservations (username, until) VALUES ($1, $2)
 			ON CONFLICT (username) DO UPDATE SET until = greatest(username_reservations.until, excluded.until)`,
 			username, holdUntil)
 		return err
 	})
+	return devices, err
 }
 
 // Deletion is what stays of a deleted account besides its reserved id.
@@ -415,6 +455,12 @@ func (s *Store) Deletion(ctx context.Context, userID string) (*Deletion, error) 
 	}
 	d.Resets, err = resets(ctx, s.pool, userID)
 	return &d, err
+}
+
+// Deleted reports whether there was an account with this id that was deleted.
+func (s *Store) Deleted(ctx context.Context, userID string) (gone bool, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM deleted_accounts WHERE user_id = $1)`, userID).Scan(&gone)
+	return gone, err
 }
 
 // resets returns the chain of account keys in order.

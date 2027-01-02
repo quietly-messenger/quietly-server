@@ -20,6 +20,7 @@ type Server struct {
 	Store *db.Store
 	Home  *home.Server
 	Files string // the attachment directory
+	Stop  func() // ends the periodic work
 }
 
 // Settings are the defaults with cheap proofs of work and generous limits for
@@ -77,7 +78,7 @@ func Start(t testing.TB, change func(*settings.Settings)) *Server {
 	t.Cleanup(ts.Close)
 	t.Cleanup(srv.Close)
 	go srv.Run(ctx)
-	s := &Server{URL: ts.URL, Pool: pool, Store: db.New(pool), Home: srv, Files: cfg.AttachmentDir}
+	s := &Server{URL: ts.URL, Pool: pool, Store: db.New(pool), Home: srv, Files: cfg.AttachmentDir, Stop: cancel}
 	if err := s.Store.SetRegistrationMode(ctx, "open"); err != nil {
 		t.Fatal(err)
 	}

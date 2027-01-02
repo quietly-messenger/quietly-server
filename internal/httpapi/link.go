@@ -15,7 +15,7 @@ func linkID(r *http.Request) []byte { return header(r, "X-Quietly-Link") }
 func (a *API) putLink(w http.ResponseWriter, r *http.Request) {
 	b, err := readBody(w, r, linkbox.MaxBytes)
 	if err == nil {
-		err = a.link.Put(linkID(r), chi.URLParam(r, "field"), b, func() bool { return a.links.Allow(a.sourceKey(r)) })
+		err = a.link.Put(linkID(r), chi.URLParam(r, "field"), b, func() bool { return a.links.Allow("", a.sourceKey(r)) })
 	}
 	if err != nil {
 		a.fail(w, r, err)

@@ -16,44 +16,71 @@ type DeviceKey struct {
 
 // WakeState is what decides when a device is woken next.
 type WakeState struct {
+	// Count is how many wakes were sent for the messages that wait, or -1 after
+	// some of them were acknowledged and not all.
 	Count     int // wakes sent for the contact messages that wait now
 	Next      *time.Time
 	IntroNext *time.Time
 	IntroLast *time.Time
-	Pending   bool // the last wake is not confirmed
+	Pending   bool  // the last wake is not confirmed
+	Seq       int64 // number of the last wake
 
-	// Read only: whether messages wait that are not quiet.
-	ContactWaiting bool
-	IntroWaiting   bool
+	// Read only: what waits that is not quiet.
+	Contact Waiting
+	Intro   Waiting
 }
 
-const loud = `EXISTS (SELECT 1 FROM envelopes e WHERE e.user_id = $1 AND e.device_id = $2
-	AND NOT e.quiet AND e.not_before <= $3 AND e.expires_at > $3 AND e.intro = `
+// Waiting says whether messages of one kind wait for a device.
+type Waiting struct {
+	Now bool
+	// Held is when the first message that is still held back becomes visible.
+	Held *time.Time
+}
 
-// UpdateWake changes the wake state of a device with fn, under a lock.
-func (s *Store) UpdateWake(ctx context.Context, k DeviceKey, now time.Time, fn func(*WakeState)) error {
+// UpdateWake changes the wake state of a device with fn, under a lock. clock is
+// read once the lock is there: everything stored before then counts.
+func (s *Store) UpdateWake(ctx context.Context, k DeviceKey, clock func() time.Time, fn func(*WakeState, time.Time)) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
 		var w WakeState
 		if err := tx.QueryRow(ctx, `
-			SELECT wake_count, wake_next, intro_wake_next, intro_wake_last, wake_pending
+			SELECT wake_count, wake_next, intro_wake_next, intro_wake_last, wake_pending, wake_seq
 			FROM account_devices WHERE user_id = $1 AND device_id = $2 FOR NO KEY UPDATE`, k.UserID, k.DeviceID).
-			Scan(&w.Count, &w.Next, &w.IntroNext, &w.IntroLast, &w.Pending); err != nil {
+			Scan(&w.Count, &w.Next, &w.IntroNext, &w.IntroLast, &w.Pending, &w.Seq); err != nil {
 			return notFound(err)
 		}
+		now := clock()
 		// A statement of its own, so that it sees everything up to the lock.
-		if err := tx.QueryRow(ctx, `SELECT `+loud+`false), `+loud+`true)`, k.UserID, k.DeviceID, now).
-			Scan(&w.ContactWaiting, &w.IntroWaiting); err != nil {
+		rows, err := tx.Query(ctx, `
+			SELECT intro, bool_or(not_before <= $3), min(not_before) FILTER (WHERE not_before > $3) FROM envelopes
+			WHERE user_id = $1 AND device_id = $2 AND NOT quiet AND expires_at > $3 GROUP BY intro`, k.UserID, k.DeviceID, now)
+		if err != nil {
 			return err
 		}
-		fn(&w)
-		_, err := tx.Exec(ctx, `
+		var intro bool
+		var v Waiting
+		if _, err := pgx.ForEachRow(rows, []any{&intro, &v.Now, &v.Held}, func() error {
+			if intro {
+				w.Intro = v
+			} else {
+				w.Contact = v
+			}
+			v = Waiting{}
+			return nil
+		}); err != nil {
+			return err
+		}
+		fn(&w, now)
+		_, err = tx.Exec(ctx, `
 			UPDATE account_devices SET
-				wake_count = $3, wake_next = $4, intro_wake_next = $5, intro_wake_last = $6, wake_pending = $7
+				wake_count = $3, wake_next = $4, intro_wake_next = $5, intro_wake_last = $6, wake_pending = $7, wake_seq = $8
 			WHERE user_id = $1 AND device_id = $2`,
-			k.UserID, k.DeviceID, w.Count, w.Next, w.IntroNext, w.IntroLast, w.Pending)
+			k.UserID, k.DeviceID, w.Count, w.Next, w.IntroNext, w.IntroLast, w.Pending, w.Seq)
 		return err
 	})
 }
+
+const loud = `EXISTS (SELECT 1 FROM envelopes e WHERE e.user_id = $1 AND e.device_id = $2
+	AND NOT e.quiet AND e.not_before <= $3 AND e.expires_at > $3)`
 
 // DueWakes returns devices for which something is due.
 func (s *Store) DueWakes(ctx context.Context, now time.Time, limit int) ([]DeviceKey, error) {
@@ -68,19 +95,48 @@ func (s *Store) DueWakes(ctx context.Context, now time.Time, limit int) ([]Devic
 }
 
 // WakePending reports whether a device has an unconfirmed wake and still has a
-// reason for it.
-func (s *Store) WakePending(ctx context.Context, k DeviceKey, now time.Time) (pending bool, err error) {
+// reason for it, and the number of that wake.
+func (s *Store) WakePending(ctx context.Context, k DeviceKey, now time.Time) (pending bool, seq int64, err error) {
 	err = s.pool.QueryRow(ctx, `
-		SELECT wake_pending AND (`+loud+`false) OR `+loud+`true))
-		FROM account_devices WHERE user_id = $1 AND device_id = $2`, k.UserID, k.DeviceID, now).Scan(&pending)
-	return pending, notFound(err)
+		SELECT wake_pending AND `+loud+`, wake_seq
+		FROM account_devices WHERE user_id = $1 AND device_id = $2`, k.UserID, k.DeviceID, now).Scan(&pending, &seq)
+	return pending, seq, notFound(err)
 }
 
-// WakeConfirmed notes that the last wake arrived.
-func (s *Store) WakeConfirmed(ctx context.Context, k DeviceKey) error {
+// PendingPushes returns the devices with a push endpoint that have an
+// unconfirmed wake and still a reason for it. With forgotten, it leaves out
+// those for which another wake is planned.
+func (s *Store) PendingPushes(ctx context.Context, now time.Time, forgotten bool) ([]DeviceKey, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT user_id::text, device_id FROM account_devices d
+		WHERE wake_pending AND push_active AND NOT ($2 AND (wake_next IS NOT NULL OR intro_wake_next IS NOT NULL)) AND EXISTS (
+			SELECT 1 FROM envelopes e WHERE e.user_id = d.user_id AND e.device_id = d.device_id
+			AND NOT e.quiet AND e.not_before <= $1 AND e.expires_at > $1)`, now, forgotten)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[DeviceKey])
+}
+
+// WakeAgain plans another wake at the given time for a device whose last one
+// was not confirmed, for each kind of message that waits and has none planned.
+func (s *Store) WakeAgain(ctx context.Context, k DeviceKey, now, at time.Time) error {
+	const waits = `EXISTS (SELECT 1 FROM envelopes e WHERE e.user_id = $1 AND e.device_id = $2
+		AND NOT e.quiet AND e.expires_at > $3 AND `
 	_, err := s.pool.Exec(ctx, `
-		UPDATE account_devices SET wake_pending = false WHERE user_id = $1 AND device_id = $2 AND wake_pending`,
-		k.UserID, k.DeviceID)
+		UPDATE account_devices SET
+			wake_next = CASE WHEN wake_next IS NULL AND `+waits+`NOT e.intro) THEN $4 ELSE wake_next END,
+			intro_wake_next = CASE WHEN intro_wake_next IS NULL AND `+waits+`e.intro) THEN $4 ELSE intro_wake_next END
+		WHERE user_id = $1 AND device_id = $2 AND wake_pending`, k.UserID, k.DeviceID, now, at)
+	return err
+}
+
+// WakeConfirmed notes that the wake with this number arrived. It says nothing
+// about later ones.
+func (s *Store) WakeConfirmed(ctx context.Context, k DeviceKey, seq int64) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE account_devices SET wake_pending = false WHERE user_id = $1 AND device_id = $2 AND wake_seq = $3 AND wake_pending`,
+		k.UserID, k.DeviceID, seq)
 	return err
 }
 
@@ -110,15 +166,16 @@ type Push struct {
 	Auth      []byte
 	Challenge []byte // hash of the activation value, while inactive
 	Active    bool
+	WakeSeq   int64 // number of the last wake
 }
 
 // PushSubscription returns a device's subscription, or ErrNotFound.
 func (s *Store) PushSubscription(ctx context.Context, k DeviceKey) (*Push, error) {
 	var p Push
 	err := s.pool.QueryRow(ctx, `
-		SELECT push_endpoint, push_p256dh, push_auth, push_challenge, push_active FROM account_devices
+		SELECT push_endpoint, push_p256dh, push_auth, push_challenge, push_active, wake_seq FROM account_devices
 		WHERE user_id = $1 AND device_id = $2 AND push_endpoint IS NOT NULL`, k.UserID, k.DeviceID).
-		Scan(&p.Endpoint, &p.P256DH, &p.Auth, &p.Challenge, &p.Active)
+		Scan(&p.Endpoint, &p.P256DH, &p.Auth, &p.Challenge, &p.Active, &p.WakeSeq)
 	if err != nil {
 		return nil, notFound(err)
 	}

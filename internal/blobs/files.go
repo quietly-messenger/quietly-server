@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -47,11 +48,12 @@ func (f *files) dir(idHash []byte) string {
 
 var errLength = errors.New("part has the wrong length")
 
-// receive writes exactly n bytes of r to a temporary file and syncs it.
-func (f *files) receive(r io.Reader, n int64) (path string, err error) {
+// receive writes exactly n bytes of r to a temporary file and syncs it. got is
+// how many bytes came, also if it fails.
+func (f *files) receive(r io.Reader, n int64) (path string, got int64, err error) {
 	t, err := os.CreateTemp(f.tmp(), "part-*")
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer func() {
 		if cerr := t.Close(); err == nil {
@@ -62,14 +64,14 @@ func (f *files) receive(r io.Reader, n int64) (path string, err error) {
 		}
 	}()
 	// One byte more would show that the body is too long.
-	got, err := io.Copy(t, io.LimitReader(r, n+1))
+	got, err = io.Copy(t, io.LimitReader(r, n+1))
 	if err != nil {
-		return "", err
+		return "", got, err
 	}
 	if got != n {
-		return "", errLength
+		return "", got, errLength
 	}
-	return t.Name(), t.Sync()
+	return t.Name(), got, t.Sync()
 }
 
 // place moves a received part into its object. It has survived a power cut once
@@ -101,22 +103,29 @@ func syncDir(dir string) error {
 
 func (f *files) remove(idHash []byte) error { return os.RemoveAll(f.dir(idHash)) }
 
-// each calls fn for every object directory.
-func (f *files) each(fn func(idHash []byte) error) error {
-	dirs, err := filepath.Glob(filepath.Join(f.objects(), "??", "*"))
-	if err != nil {
-		return err
-	}
-	for _, d := range dirs {
-		hash, err := hex.DecodeString(filepath.Base(d))
-		if err != nil || len(hash) != 32 {
-			continue // not ours
+// each calls fn for all object directories, in batches.
+func (f *files) each(batch int, fn func(hashes [][]byte) error) error {
+	var hashes [][]byte
+	for i := range 256 {
+		entries, err := os.ReadDir(filepath.Join(f.objects(), fmt.Sprintf("%02x", i)))
+		if err != nil {
+			slog.Warn("read an attachment directory", "error", err)
+			continue
 		}
-		if err := fn(hash); err != nil {
-			return err
+		for _, e := range entries {
+			hash, err := hex.DecodeString(e.Name())
+			if err != nil || len(hash) != 32 {
+				continue // not ours
+			}
+			if hashes = append(hashes, hash); len(hashes) == batch {
+				if err := fn(hashes); err != nil {
+					return err
+				}
+				hashes = hashes[:0]
+			}
 		}
 	}
-	return nil
+	return fn(hashes)
 }
 
 // reader reads the parts of an object as one file.

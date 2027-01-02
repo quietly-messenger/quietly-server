@@ -71,7 +71,7 @@ func (a *API) fetchMessages(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
-	wire.WriteJSON(w, http.StatusOK, out)
+	a.answer(w, r, http.StatusOK, out)
 }
 
 func (a *API) websocket(w http.ResponseWriter, r *http.Request) {

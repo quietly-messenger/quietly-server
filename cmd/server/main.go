@@ -7,10 +7,14 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -61,7 +65,14 @@ func command(ctx context.Context, args []string) error {
 }
 
 func connect(ctx context.Context, url string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("database: %w", err)
+	}
+	// The default is four on a small machine. Waiting requests would block each
+	// other soon. pool_max_conns in the URL still wins if it is higher.
+	cfg.MaxConns = max(cfg.MaxConns, 16)
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("database: %w", err)
 	}
@@ -93,9 +104,30 @@ func serve(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("tls: %w", err)
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { srv.Run(ctx) })
+	defer wg.Wait() // before the pool closes
+	defer cancel()
 	defer srv.Close()
-	go srv.Run(ctx)
 	return listen(ctx, cfg.Addr, srv, tlsCfg)
+}
+
+// noAddresses takes what net/http logs, and removes the client's address: when
+// somebody used the server, and from where, is not written down.
+type noAddresses struct{}
+
+var clientAddress = regexp.MustCompile(`(\d{1,3}(\.\d{1,3}){3}|\[[0-9A-Fa-f:.]+(%[^\]]*)?\]):\d+`)
+
+func (noAddresses) Write(p []byte) (int, error) {
+	msg := strings.TrimSpace(clientAddress.ReplaceAllString(string(p), "a client"))
+	// Scanners and lost connections cause most of these.
+	if strings.Contains(msg, "TLS handshake error") {
+		slog.Debug(msg)
+	} else {
+		slog.Warn(msg)
+	}
+	return len(p), nil
 }
 
 // listen serves until ctx ends. The timeouts bound slow and idle clients;
@@ -111,6 +143,7 @@ func listen(ctx context.Context, addr string, h http.Handler, tlsCfg *tls.Config
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 		TLSConfig:         tlsCfg,
+		ErrorLog:          log.New(noAddresses{}, "", 0),
 	}
 	done := make(chan error, 1)
 	go func() {

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/quietly-messenger/quietly-server/internal/live"
 	"github.com/quietly-messenger/quietly-server/internal/settings"
 	"github.com/quietly-messenger/quietly-server/internal/testkit"
@@ -414,6 +416,15 @@ func TestSocketFlood(t *testing.T) {
 	sock := testkit.Register(t, s.URL, "bob").Connect()
 	for range 500 {
 		if sock.Conn.WriteJSON(live.Frame{Type: "ping"}) != nil {
+			break
+		}
+	}
+	sock.WaitClosed()
+
+	// Ping frames of the WebSocket protocol count too.
+	sock = testkit.Register(t, s.URL, "eve").Connect()
+	for range 500 {
+		if sock.Conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) != nil {
 			break
 		}
 	}

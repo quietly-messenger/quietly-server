@@ -12,6 +12,7 @@ import (
 	"errors"
 	"log/slog"
 	mrand "math/rand/v2"
+	"strings"
 	"time"
 
 	"github.com/quietly-messenger/quietly-crypto/account"
@@ -250,7 +251,7 @@ func (s *Service) charge(now time.Time, userID, addr string, intro bool) error {
 	}
 	if !counter.Take(now, 1,
 		quota.Charge{Key: userID, Limit: limit},
-		quota.Charge{Key: s.addrs.Key(now, userID, addr), Limit: quota.Share(limit)}) {
+		s.addrs.Charge(now, userID, addr, quota.Share(limit))) {
 		return wire.RateLimited(period/4, "too many messages for this recipient")
 	}
 	return nil
@@ -333,16 +334,18 @@ func (s *Service) Ack(ctx context.Context, userID string, deviceID uint16, ids [
 		return wire.Errorf(wire.CodeInvalidPayload, "gap must be the id of a gap marker")
 	}
 	for _, id := range ids {
-		if len(id) != idLen {
+		if len(id) != idLen || strings.Trim(id, idAlphabet) != "" {
 			return wire.Errorf(wire.CodeInvalidPayload, "malformed message id")
 		}
 	}
-	return s.store.Ack(ctx, userID, deviceID, ids, gap)
+	return s.store.Ack(ctx, userID, deviceID, ids, gap, s.now().Add(s.cfg.WakeGrace))
 }
 
 const idLen = 26
 
-var crockford = base32.NewEncoding("0123456789ABCDEFGHJKMNPQRSTVWXYZ").WithPadding(base32.NoPadding)
+const idAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+var crockford = base32.NewEncoding(idAlphabet).WithPadding(base32.NoPadding)
 
 // newID returns an id in ULID form, u48 milliseconds || 80 random bits. Unlike
 // a monotonic ULID it does not count up within a millisecond: the sender sees

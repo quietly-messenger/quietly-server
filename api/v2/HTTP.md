@@ -27,7 +27,7 @@ Two codes cover more than one case:
 | Code | HTTP | When |
 |---|---|---|
 | `conflict` | 409 | a token version or manifest id that does not follow the stored one; an account with this key exists or existed; an attachment part after completion, or completion while parts are missing; a link field that was written already or comes too early; a push activation value that does not fit |
-| `not_found` | 404 | no such path; an attachment that is unknown, expired, unfinished (for a download) or called with a wrong write key |
+| `not_found` | 404 | no such path, or not with this method; an attachment that is unknown, expired, unfinished (for a download) or called with a wrong write key |
 
 ## Shared parts
 
@@ -183,7 +183,7 @@ Not signed. Headers `X-Quietly-Version` and `X-Quietly-Delivery-Token: <b64(32)>
   "gap": { "id": 3, "contact": 2, "intro": 1, "since": 0, "until": 0 } }
 ```
 
-Messages come in order of arrival and come again until they are acknowledged, so acknowledge before fetching on. One answer holds at most `limit` messages (500 at most) and about 4 MiB of content. `remaining` counts everything that waits and is not in this answer. `gap` is there only if messages were refused because the queue was full.
+Messages come in order of arrival and come again until they are acknowledged, so acknowledge before fetching on. One answer holds at most `limit` messages (500 at most) and about 4 MiB of content. The client has about 30 seconds plus one for every 16 KiB to read it, so on a slow connection ask for fewer. `remaining` counts everything that waits and is not in this answer. `gap` is there only if messages were refused because the queue was full.
 
 ### `POST /v2/messages/ack`
 
@@ -212,7 +212,7 @@ Nothing is pushed on connecting: connect first, then fetch the queue. The server
 
 WebSocket with the header `X-Quietly-Wake-Token: <b64(32)>`, the token itself. `forbidden` if it is unknown. The only frame is the text `{"type":"wake"}`. The server pings every 4 minutes and closes a connection that is silent for 15; answer its pings, which WebSocket libraries do by themselves, and send nothing else.
 
-A wake comes for the first message that is not quiet, then after 15 minutes, 1 hour and 6 hours as long as such a message waits. The next cycle begins with the first message after all of them were **acknowledged**. For messages with the intro token there is at most one wake per hour. The server pings right after a wake; if no pong comes, it repeats the wake when the socket is opened again. So a wake may come twice and is never lost with a dead connection. A device that is connected to `/v2/ws` is woken only if it does not acknowledge a message within 30 seconds.
+A wake comes for the first message that is not quiet, then after 15 minutes, 1 hour and 6 hours as long as such a message waits. The next cycle begins with the first message after all of them were **acknowledged**. If only some were, it begins 30 seconds after that ack, so acknowledge everything that `remaining` announces. For messages with the intro token there is at most one wake per hour; one that arrives earlier waits for the end of the hour. The server pings right after a wake; if no pong comes, it repeats the wake when the socket is opened again. So a wake may come twice and is never lost with a dead connection. A device that is connected to `/v2/ws` is woken only if it does not acknowledge a message within 30 seconds.
 
 ### `PUT /v2/devices/self/push`
 

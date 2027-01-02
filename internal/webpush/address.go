@@ -86,6 +86,8 @@ var nonPublicPrefixes = func() []*net.IPNet {
 		"2001:db8::/32",   // documentation
 		"2002::/16",       // 6to4 (embeds IPv4)
 		"fec0::/10",       // deprecated site-local
+		"192.88.99.0/24",  // 6to4 relay anycast
+		"3fff::/20",       // documentation
 	} {
 		_, n, err := net.ParseCIDR(c)
 		if err != nil {
@@ -105,6 +107,9 @@ func isPublicIP(ip net.IP) bool {
 		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() ||
 		ip.IsInterfaceLocalMulticast() {
 		return false
+	}
+	if ip.To4() == nil && ip[0]>>5 != 1 {
+		return false // outside 2000::/3 nothing is public today
 	}
 	for _, n := range nonPublicPrefixes {
 		if n.Contains(ip) {
@@ -138,6 +143,9 @@ func NewClient(timeout time.Duration, allowInsecureDev bool) *http.Client {
 		Timeout: timeout,
 		Transport: &http.Transport{
 			DialContext:           dialer.DialContext,
+			MaxIdleConns:          50,
+			MaxIdleConnsPerHost:   2,
+			IdleConnTimeout:       30 * time.Second,
 			TLSHandshakeTimeout:   timeout,
 			ResponseHeaderTimeout: timeout,
 		},

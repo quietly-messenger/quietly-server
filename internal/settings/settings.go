@@ -157,7 +157,7 @@ func Load() (*Settings, error) {
 
 		MessageTTL:       days(r.number("MESSAGE_TTL_DAYS", 30, 1, 365)),
 		DeliveryJitter:   time.Duration(r.number("DELIVERY_JITTER_MS", 0, 0, 5000)) * time.Millisecond,
-		IntroPowBits:     r.number("INTRO_POW_BITS", 18, 1, pow.MaxDifficultyV2),
+		IntroPowBits:     r.number("INTRO_POW_BITS", 18, 1, pow.MaxIntroDifficulty),
 		IntroPerHour:     r.number("INTRO_PER_HOUR", 120, 1, 1_000_000),
 		IntroQueueMax:    r.number("INTRO_QUEUE_MAX", 200, 1, 1_000_000),
 		ContactPerMinute: r.number("CONTACT_PER_MINUTE", 300, 1, 1_000_000),
@@ -243,7 +243,7 @@ func (r *reader) hosts(s *Settings) {
 		}
 		s.Hosts = append(s.Hosts, n)
 	}
-	if os.Getenv("SERVER_HOSTS") == "" {
+	if len(list("SERVER_HOSTS")) == 0 {
 		r.fail("SERVER_HOSTS", "not set; list the names clients use for this server, for example chat.example.org")
 	}
 }

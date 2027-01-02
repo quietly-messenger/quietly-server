@@ -66,7 +66,7 @@ cp .env.example .env   # DATABASE_URL already points at the `postgres` service
 docker compose up --build
 ```
 
-This runs the migrations and starts the server on `:8080`. Before others can reach it, go through the checklist in [`docs/OPERATING.md`](docs/OPERATING.md), which also explains the upgrade from protocol v1.
+This runs the migrations and starts the server on `127.0.0.1:8080`. Before others can reach it, go through the checklist in [`docs/OPERATING.md`](docs/OPERATING.md), which also explains the upgrade from protocol v1.
 
 ### Run locally (without Docker)
 
@@ -76,26 +76,18 @@ cd quietly-server
 cp .env.example .env
 ```
 
-**Edit `.env` before going further.** `DATABASE_URL` ships as a placeholder and will not connect as-is. For the local Compose setup, the matching value is:
+In `.env`, set `SERVER_ADDR=127.0.0.1:8080`, a writable `ATTACHMENT_DIR`, and a database on this machine:
 
 ```
 DATABASE_URL=postgresql://quietly:quietly@localhost:5432/quietly?sslmode=disable
 ```
 
-Compose reads the same `.env`, so if you change `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, or `POSTGRES_PORT`, keep `DATABASE_URL` consistent with them.
-
 ```bash
-# start Postgres
-docker compose up -d postgres
-
-# run migrations
+docker run -d --name quietly-db -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_USER=quietly -e POSTGRES_PASSWORD=quietly postgres:16-alpine
 make migrate-up
-
-# run the server
 make run
 ```
-
-The server listens on `:8080` by default (configurable, see below).
 
 The server itself reads only the process environment; it never opens `.env`. Locally, the `Makefile` loads `.env` and exports it before running. In deployment, configuration comes from systemd `Environment=` or whatever supervisor you use — no `.env` file is involved.
 

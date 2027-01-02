@@ -99,8 +99,8 @@ func (s *Store) Enqueue(ctx context.Context, e *Envelope, limit int, w Wake, has
 		var n, loud int
 		if err := tx.QueryRow(ctx, `
 			SELECT count(*), count(*) FILTER (WHERE NOT quiet) FROM envelopes
-			WHERE user_id = $1 AND device_id = $2 AND intro = $3 AND expires_at > $4`,
-			e.UserID, e.DeviceID, e.Intro, e.ServerTS).Scan(&n, &loud); err != nil {
+			WHERE user_id = $1 AND device_id = $2 AND intro = $3 AND expires_at > clock_timestamp()`,
+			e.UserID, e.DeviceID, e.Intro).Scan(&n, &loud); err != nil {
 			return err
 		}
 		if n >= limit {
@@ -152,10 +152,12 @@ func planWake(ctx context.Context, tx pgx.Tx, e *Envelope, waiting int, w Wake) 
 	switch {
 	case e.Quiet:
 	case e.Intro:
+		// Within the pause after the last one, at its end.
 		_, err = tx.Exec(ctx, `
-			UPDATE account_devices SET intro_wake_next = COALESCE(intro_wake_next, $3)
-			WHERE user_id = $1 AND device_id = $2 AND (intro_wake_last IS NULL OR intro_wake_last <= $4)`,
-			e.UserID, e.DeviceID, w.At, e.ServerTS.Add(-w.IntroPause))
+			UPDATE account_devices SET
+				intro_wake_next = COALESCE(intro_wake_next, GREATEST($3, intro_wake_last + make_interval(secs => $4)))
+			WHERE user_id = $1 AND device_id = $2`,
+			e.UserID, e.DeviceID, w.At, w.IntroPause.Seconds())
 	case waiting == 0:
 		// Everything before this was fetched and acknowledged.
 		_, err = tx.Exec(ctx, `
@@ -247,21 +249,53 @@ func (s *Store) Envelope(ctx context.Context, userID string, deviceID uint16, id
 // Ack deletes messages of a device. Ids that are not in its queue are ignored,
 // whether they never existed or belong to somebody else. If gap is the current
 // gap marker, it is cleared.
-func (s *Store) Ack(ctx context.Context, userID string, deviceID uint16, ids []string, gap int64) error {
+//
+// If messages are left that want to wake the device, a new cycle of wakes
+// begins at wakeAt: a device that stops in the middle of its queue would
+// otherwise wait for a message to an empty queue, which cannot come. The count
+// of -1 keeps messages that arrive until then from starting it earlier, since
+// the device may still be at work.
+func (s *Store) Ack(ctx context.Context, userID string, deviceID uint16, ids []string, gap int64, wakeAt time.Time) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
+		// First the device and then its messages, like everybody else.
+		var locked int
+		err := tx.QueryRow(ctx, `
+			SELECT 1 FROM account_devices WHERE user_id = $1 AND device_id = $2 FOR NO KEY UPDATE`,
+			userID, deviceID).Scan(&locked)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil // removed, and its queue with it
+		}
+		if err != nil {
+			return err
+		}
+		left := false
 		if len(ids) > 0 {
-			if _, err := tx.Exec(ctx, `
+			tag, err := tx.Exec(ctx, `
 				DELETE FROM envelopes WHERE user_id = $1 AND device_id = $2 AND id = ANY($3)`,
-				userID, deviceID, ids); err != nil {
+				userID, deviceID, ids)
+			if err != nil {
 				return err
 			}
+			if tag.RowsAffected() > 0 {
+				if err := tx.QueryRow(ctx, `
+					SELECT EXISTS (SELECT 1 FROM envelopes WHERE user_id = $1 AND device_id = $2
+						AND NOT intro AND NOT quiet AND expires_at > now())`, userID, deviceID).Scan(&left); err != nil {
+					return err
+				}
+			}
 		}
-		if gap <= 0 {
-			return nil
-		}
-		_, err := tx.Exec(ctx, `
-			UPDATE account_devices SET gap_contact = 0, gap_intro = 0, gap_since = NULL, gap_until = NULL
-			WHERE user_id = $1 AND device_id = $2 AND gap_seq = $3`, userID, deviceID, gap)
+		// One statement: PostgreSQL checks the foreign key again if a transaction
+		// changes a row twice, and that would lock the account after the device.
+		_, err = tx.Exec(ctx, `
+			UPDATE account_devices SET
+				wake_count  = CASE WHEN $3 THEN -1 ELSE wake_count END,
+				wake_next   = CASE WHEN $3 THEN $4 ELSE wake_next END,
+				gap_contact = CASE WHEN gap_seq = $5 THEN 0 ELSE gap_contact END,
+				gap_intro   = CASE WHEN gap_seq = $5 THEN 0 ELSE gap_intro END,
+				gap_since   = CASE WHEN gap_seq = $5 THEN NULL ELSE gap_since END,
+				gap_until   = CASE WHEN gap_seq = $5 THEN NULL ELSE gap_until END
+			WHERE user_id = $1 AND device_id = $2 AND ($3 OR gap_seq = $5 AND gap_since IS NOT NULL)`,
+			userID, deviceID, left, wakeAt, gap)
 		return err
 	})
 }
