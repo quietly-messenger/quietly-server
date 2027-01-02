@@ -1,0 +1,248 @@
+package wire
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+)
+
+// Bytes is a binary value, in JSON base64url without padding (§1).
+type Bytes []byte
+
+// MarshalJSON implements json.Marshaler.
+func (b Bytes) MarshalJSON() ([]byte, error) {
+	out := make([]byte, 0, base64.RawURLEncoding.EncodedLen(len(b))+2)
+	out = append(out, '"')
+	out = base64.RawURLEncoding.AppendEncode(out, b)
+	return append(out, '"'), nil
+}
+
+var errBase64 = errors.New("not base64url without padding")
+
+// UnmarshalJSON implements json.Unmarshaler. Decoding is strict, so that one
+// value has exactly one encoding.
+func (b *Bytes) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*b = nil
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return errBase64
+	}
+	dec, err := DecodeBytes(s)
+	if err != nil {
+		return err
+	}
+	*b = dec
+	return nil
+}
+
+var strictB64 = base64.RawURLEncoding.Strict()
+
+// DecodeBytes decodes base64url without padding, strictly.
+func DecodeBytes(s string) ([]byte, error) {
+	// encoding/base64 skips line breaks even in strict mode.
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' || s[i] == '\r' {
+			return nil, errBase64
+		}
+	}
+	dec, err := strictB64.DecodeString(s)
+	if err != nil {
+		return nil, errBase64
+	}
+	return dec, nil
+}
+
+// EncodeBytes is the inverse of DecodeBytes.
+func EncodeBytes(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+// ServerInfo is the response to GET /v2/server.
+type ServerInfo struct {
+	V            string    `json:"v"`
+	Suites       []uint16  `json:"suites"`
+	Registration string    `json:"registration"`
+	Pow          PowParams `json:"pow"`
+	Limits       Limits    `json:"limits"`
+	ServerTime   int64     `json:"server_time"`
+}
+
+// PowParams describes the registration proof of work (§13.4).
+type PowParams struct {
+	Challenge Bytes `json:"challenge"`
+	Bits      int   `json:"bits"`
+	WindowMs  int64 `json:"window_ms"`
+}
+
+// Limits are the server-side parameters a client has to respect (§17).
+type Limits struct {
+	MaxDevices       int `json:"max_devices_per_account"`
+	TokenOverlapDays int `json:"token_overlap_days"`
+}
+
+// Pow is the solved registration proof of work.
+type Pow struct {
+	Challenge Bytes   `json:"challenge"`
+	Nonce     *uint64 `json:"nonce"`
+}
+
+// Prekey is a one-time prekey pair, X25519 || ML-KEM-1024 (§4).
+type Prekey struct {
+	ID  uint32 `json:"id"`
+	Key Bytes  `json:"key"`
+}
+
+// SignedList is a device list with its signature (§3.3).
+type SignedList struct {
+	List Bytes `json:"list"`
+	Sig  Bytes `json:"list_sig"`
+}
+
+// SignedManifest is a prekey manifest with its signature and the one-time
+// prekeys it covers (§4.1). The signed prekey is inside the manifest.
+type SignedManifest struct {
+	Manifest Bytes    `json:"manifest"`
+	Sig      Bytes    `json:"manifest_sig"`
+	OneTime  []Prekey `json:"one_time_prekeys"`
+}
+
+// CreateAccount is POST /v2/accounts (§13.3).
+type CreateAccount struct {
+	V            string `json:"v"`
+	Username     string `json:"username"`
+	Pow          Pow    `json:"pow"`
+	AIK          Bytes  `json:"aik"`
+	Record       Bytes  `json:"record"`
+	IntroToken   Bytes  `json:"intro_token"`
+	ContactToken struct {
+		Hash Bytes  `json:"hash"`
+		Ver  uint32 `json:"ver"`
+	} `json:"contact_token"`
+	SignedList
+	SignedManifest
+}
+
+// AccountCreated is the 201 of POST /v2/accounts.
+type AccountCreated struct {
+	V        string `json:"v"`
+	UserID   string `json:"user_id"`
+	DeviceID uint16 `json:"device_id"`
+	Username string `json:"username"`
+}
+
+// ResetStatement is one link of the chain of account keys: the statement as it
+// was signed, and the signature of the old key (§3.6).
+type ResetStatement struct {
+	Statement Bytes `json:"statement"`
+	Sig       Bytes `json:"sig"`
+}
+
+// Identity is the response to both identity lookups (§14.2).
+type Identity struct {
+	V          string           `json:"v"`
+	UserID     string           `json:"user_id"`
+	Username   string           `json:"username"`
+	AIK        Bytes            `json:"aik"`
+	Resets     []ResetStatement `json:"resets"`
+	Records    []Bytes          `json:"records"`
+	IntroToken Bytes            `json:"intro_token"`
+	SignedList
+}
+
+// Bundle is the response to a bundle fetch (§4.3).
+type Bundle struct {
+	V        string  `json:"v"`
+	UserID   string  `json:"user_id"`
+	DeviceID uint16  `json:"device_id"`
+	Suite    uint16  `json:"suite"`
+	Manifest Bytes   `json:"manifest"`
+	Sig      Bytes   `json:"manifest_sig"`
+	OneTime  *Prekey `json:"one_time_prekey"`
+}
+
+// PutDeviceList is PUT /v2/device-list (§3.3). Records holds the records of
+// the devices that are new in this list and nothing else.
+type PutDeviceList struct {
+	V string `json:"v"`
+	SignedList
+	Records []Bytes `json:"records"`
+}
+
+// PutPrekeys is PUT /v2/devices/self/prekeys.
+type PutPrekeys struct {
+	V string `json:"v"`
+	SignedManifest
+}
+
+// PutIntroToken is PUT /v2/account/intro-token.
+type PutIntroToken struct {
+	V     string `json:"v"`
+	Token Bytes  `json:"token"`
+	Ver   uint32 `json:"ver"`
+}
+
+// PutContactToken is PUT /v2/account/contact-token. StopPrevious ends the
+// overlap in which earlier tokens still work ("stop now", §11.1).
+type PutContactToken struct {
+	V            string `json:"v"`
+	Hash         Bytes  `json:"hash"`
+	Ver          uint32 `json:"ver"`
+	StopPrevious bool   `json:"stop_previous,omitempty"`
+}
+
+// AccountState is the response to GET /v2/account/state.
+type AccountState struct {
+	V               string `json:"v"`
+	Username        string `json:"username"`
+	IntroTokenVer   uint32 `json:"intro_token_ver"`
+	ContactTokenVer uint32 `json:"contact_token_ver"`
+	ListVersion     uint32 `json:"device_list_version"`
+	// StartCounter is the highest value stored before this request.
+	StartCounter uint64 `json:"start_counter"`
+}
+
+// Restore is POST /v2/account/restore (§3.5). Record and the manifest fields
+// are present only when a fresh installation restores.
+type Restore struct {
+	V string `json:"v"`
+	SignedList
+	Record Bytes `json:"record,omitempty"`
+	SignedManifest
+}
+
+// DeleteStatement is the account key's word that the account is deleted (§3.7).
+type DeleteStatement struct {
+	TimestampMs uint64 `json:"timestamp"`
+	Sig         Bytes  `json:"sig"`
+}
+
+// DeleteAccount is DELETE /v2/account.
+type DeleteAccount struct {
+	V string `json:"v"`
+	DeleteStatement
+}
+
+// Versioned is implemented by every request body, so that one place checks v.
+type Versioned interface{ ProtocolVersion() string }
+
+// ProtocolVersion implements Versioned.
+func (r *CreateAccount) ProtocolVersion() string { return r.V }
+
+// ProtocolVersion implements Versioned.
+func (r *PutDeviceList) ProtocolVersion() string { return r.V }
+
+// ProtocolVersion implements Versioned.
+func (r *PutPrekeys) ProtocolVersion() string { return r.V }
+
+// ProtocolVersion implements Versioned.
+func (r *PutIntroToken) ProtocolVersion() string { return r.V }
+
+// ProtocolVersion implements Versioned.
+func (r *PutContactToken) ProtocolVersion() string { return r.V }
+
+// ProtocolVersion implements Versioned.
+func (r *Restore) ProtocolVersion() string { return r.V }
+
+// ProtocolVersion implements Versioned.
+func (r *DeleteAccount) ProtocolVersion() string { return r.V }

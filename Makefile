@@ -6,7 +6,7 @@ ifneq (,$(wildcard ./.env))
 	export
 endif
 
-BINARY_NAME := server
+BINARY_NAME := quietly-server
 BUILD_DIR := ./out
 CMD_PATH := ./cmd/server
 
@@ -15,7 +15,7 @@ DEV_CERT_DIR := deploy/dev-certs
 DEV_CERT := $(DEV_CERT_DIR)/dev-cert.pem
 DEV_KEY := $(DEV_CERT_DIR)/dev-key.pem
 
-.PHONY: build run dev-cert test migrate-up migrate-down lint
+.PHONY: build run dev-server dev-cert test migrate-up migrate-down lint
 
 ## build: compile the server binary to ./out
 build:
@@ -25,6 +25,10 @@ build:
 ## run: run the server locally
 run:
 	go run $(CMD_PATH)
+
+## dev-server: throwaway server for client development (see scripts/dev-server.sh)
+dev-server:
+	./scripts/dev-server.sh
 
 ## dev-cert: generate a self-signed dev TLS cert (idempotent; SANs localhost/127.0.0.1/10.0.2.2)
 dev-cert:

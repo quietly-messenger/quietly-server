@@ -1,0 +1,214 @@
+// Package reqauth checks signed requests (api/v2/PROTOCOL.md §14.1).
+package reqauth
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/quietly-messenger/quietly-crypto/account"
+
+	"github.com/quietly-messenger/quietly-server/internal/db"
+	"github.com/quietly-messenger/quietly-server/internal/wire"
+)
+
+// Caller is an authenticated device of the current signed list.
+type Caller struct {
+	UserID   string
+	DeviceID uint16
+	Primary  bool
+	// Device is the device as its signed record describes it.
+	Device *account.Device
+}
+
+// Devices is the lookup that authentication needs.
+type Devices interface {
+	DeviceForAuth(ctx context.Context, userID string, deviceID uint16) (d *db.AuthDevice, removed bool, err error)
+	Deletion(ctx context.Context, userID string) (ts int64, statement []byte, err error)
+}
+
+// Auth verifies requests.
+type Auth struct {
+	devices Devices
+	hosts   map[string]bool
+	skew    time.Duration
+	nonces  *nonceCache
+	now     func() time.Time
+}
+
+// New returns an Auth. hosts are the names under which clients reach this
+// server, in the form of NormalizeHost.
+func New(devices Devices, hosts []string, skew time.Duration) *Auth {
+	a := &Auth{
+		devices: devices,
+		hosts:   map[string]bool{},
+		skew:    skew,
+		nonces:  newNonceCache(2 * skew),
+		now:     time.Now,
+	}
+	for _, h := range hosts {
+		a.hosts[h] = true
+	}
+	return a
+}
+
+// NormalizeHost returns the form of a host name that is signed: lower case,
+// with the port only if it is not 443.
+func NormalizeHost(h string) string {
+	return strings.TrimSuffix(strings.ToLower(h), ":443")
+}
+
+// Request is a request whose headers were read and whose signature was not
+// checked yet.
+type Request struct {
+	UserID   string
+	DeviceID uint16
+
+	signed account.Request
+	sig    []byte
+}
+
+// Body returns the body that the signature covers.
+func (q *Request) Body() []byte { return q.signed.Body }
+
+// Host returns the name under which the client reached this server.
+func (q *Request) Host() string { return q.signed.Host }
+
+// Read takes the authentication headers from r and checks everything that does
+// not need a key. It does not read the body.
+func (a *Auth) Read(r *http.Request) (*Request, error) {
+	h := r.Header
+	version, device, ts, nonce, sig := h.Get("X-Quietly-Version"), h.Get("X-Quietly-Device"),
+		h.Get("X-Quietly-Timestamp"), h.Get("X-Quietly-Nonce"), h.Get("X-Quietly-Signature")
+	if version == "" || device == "" || ts == "" || nonce == "" || sig == "" {
+		return nil, wire.Errorf(wire.CodeSignatureMissing, "missing X-Quietly-* headers")
+	}
+	if version != wire.Version {
+		return nil, wire.Errorf(wire.CodeVersionMismatch, "unsupported protocol version")
+	}
+	// RequestURI is the path exactly as it was sent, which is what was signed.
+	q := &Request{signed: account.Request{
+		Host: NormalizeHost(r.Host), Method: r.Method, Path: r.RequestURI, Nonce: nonce,
+	}}
+	var err error
+	if q.UserID, q.DeviceID, err = parseDevice(device); err != nil {
+		return nil, wire.Errorf(wire.CodeSignatureMissing, "malformed X-Quietly-Device")
+	}
+	if q.signed.TimestampMS, err = strconv.ParseInt(ts, 10, 64); err != nil || strconv.FormatInt(q.signed.TimestampMS, 10) != ts {
+		return nil, wire.Errorf(wire.CodeSignatureMissing, "malformed X-Quietly-Timestamp")
+	}
+	if b, err := wire.DecodeBytes(nonce); err != nil || len(b) != 16 {
+		return nil, wire.Errorf(wire.CodeSignatureMissing, "malformed X-Quietly-Nonce")
+	}
+	if q.sig, err = wire.DecodeBytes(sig); err != nil || len(q.sig) != account.SignatureSize {
+		return nil, wire.Errorf(wire.CodeSignatureMissing, "malformed X-Quietly-Signature")
+	}
+	if d := a.now().Sub(time.UnixMilli(q.signed.TimestampMS)); d > a.skew || d < -a.skew {
+		return nil, wire.Errorf(wire.CodeTimestampOutOfWindow, "timestamp outside window")
+	}
+	// The name is part of what was signed. Accepting any name would let another
+	// server pass on requests that were meant for it.
+	if !a.hosts[q.signed.Host] {
+		return nil, wire.Errorf(wire.CodeSignatureInvalid, "this server does not answer to this host name")
+	}
+	return q, nil
+}
+
+// ReadBody reads the body of r into q.
+func (q *Request) ReadBody(w http.ResponseWriter, r *http.Request, limit int64) error {
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return wire.Errorf(wire.CodePayloadTooLarge, "request body too large")
+		}
+		return wire.Errorf(wire.CodeInvalidPayload, "could not read the request body")
+	}
+	q.signed.Body = b
+	return nil
+}
+
+// Verify checks the signature of q under dsk and then records the nonce. The
+// nonce is recorded only for authentic requests (v1 §5.3).
+func (a *Auth) Verify(q *Request, dsk []byte) error {
+	if err := q.signed.Verify(dsk, q.sig); err != nil {
+		return wire.Errorf(wire.CodeSignatureInvalid, "signature does not verify")
+	}
+	device := q.UserID + "." + strconv.Itoa(int(q.DeviceID))
+	switch a.nonces.add(a.now(), device, q.signed.Nonce) {
+	case nonceReplayed:
+		return wire.Errorf(wire.CodeNonceReplayed, "nonce replayed")
+	case nonceFull:
+		return wire.RateLimited(a.skew, "too many signed requests")
+	}
+	return nil
+}
+
+// Authenticate reads and verifies a request of an existing device. Its key is
+// the one in the current signed list.
+func (a *Auth) Authenticate(w http.ResponseWriter, r *http.Request, bodyLimit int64) (*Caller, *Request, error) {
+	q, err := a.Read(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	d, err := a.lookup(r.Context(), q)
+	if err != nil {
+		return nil, nil, err
+	}
+	rec, err := account.ParseRecord(d.Record)
+	if err != nil {
+		return nil, nil, fmt.Errorf("stored record: %w", err)
+	}
+	if err := q.ReadBody(w, r, bodyLimit); err != nil {
+		return nil, nil, err
+	}
+	if err := a.Verify(q, rec.DSK); err != nil {
+		return nil, nil, err
+	}
+	return &Caller{
+		UserID: q.UserID, DeviceID: q.DeviceID, Primary: d.Primary,
+		Device: &account.Device{UserID: rec.UserID, DeviceID: rec.DeviceID, Primary: d.Primary, DSK: rec.DSK, IDK: rec.IDK},
+	}, q, nil
+}
+
+func (a *Auth) lookup(ctx context.Context, q *Request) (*db.AuthDevice, error) {
+	d, removed, err := a.devices.DeviceForAuth(ctx, q.UserID, q.DeviceID)
+	if err == nil {
+		return d, nil
+	}
+	if !db.IsMissing(err) {
+		return nil, err
+	}
+	if removed {
+		return nil, wire.Errorf(wire.CodeDeviceRevoked, "device is not in the current list")
+	}
+	// The account may have been deleted. Its other devices get the signed
+	// statement along, because they do not take this server's word for it
+	// (§3.7).
+	ts, statement, err := a.devices.Deletion(ctx, q.UserID)
+	if err == nil {
+		e := wire.Errorf(wire.CodeDeviceRevoked, "account deleted")
+		e.Deleted = &wire.DeleteStatement{TimestampMs: uint64(ts), Sig: statement}
+		return nil, e
+	}
+	if !db.IsMissing(err) {
+		return nil, err
+	}
+	return nil, wire.Errorf(wire.CodeDeviceUnknown, "device unknown")
+}
+
+var errDevice = errors.New("malformed device")
+
+func parseDevice(s string) (user string, id uint16, err error) {
+	user, dev, ok := strings.Cut(s, ".")
+	if _, err := account.ParseUserID(user); !ok || err != nil {
+		return "", 0, errDevice
+	}
+	id, err = wire.ParseDeviceID(dev)
+	return user, id, err
+}
