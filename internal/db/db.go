@@ -124,6 +124,7 @@ func (s *Store) Cleanup(ctx context.Context, now time.Time) error {
 		`DELETE FROM envelopes WHERE expires_at < $1`,
 		`DELETE FROM intro_accepted WHERE expires_at < $1`,
 		`DELETE FROM old_contact_tokens WHERE valid_until < $1`,
+		`DELETE FROM invites WHERE expires_at < $1`,
 		`DELETE FROM username_reservations WHERE until < $1`,
 	} {
 		if _, err := s.pool.Exec(ctx, q, now); err != nil {

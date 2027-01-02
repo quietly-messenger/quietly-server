@@ -118,6 +118,7 @@ type CreateAccount struct {
 	V            string `json:"v"`
 	Username     string `json:"username"`
 	Pow          Pow    `json:"pow"`
+	Invite       Bytes  `json:"invite,omitempty"` // the bytes of the code
 	AIK          Bytes  `json:"aik"`
 	Record       Bytes  `json:"record"`
 	IntroToken   Bytes  `json:"intro_token"`

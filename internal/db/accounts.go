@@ -78,9 +78,16 @@ func scanAccount(row pgx.Row) (*Account, error) {
 }
 
 // CreateAccount stores an account with its first device. It returns
-// ErrUsernameTaken or ErrIDReserved without side effects.
-func (s *Store) CreateAccount(ctx context.Context, a *Account, d *NewDevice) error {
+// ErrInviteInvalid, ErrUsernameTaken or ErrIDReserved without side effects.
+// inviteHash is the hash of the invite that pays for the account, or nil if
+// none is needed.
+func (s *Store) CreateAccount(ctx context.Context, a *Account, d *NewDevice, inviteHash []byte) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
+		if inviteHash != nil {
+			if err := useInvite(ctx, tx, inviteHash); err != nil {
+				return err
+			}
+		}
 		_, err := tx.Exec(ctx, `
 			INSERT INTO accounts (user_id, username, aik, list, list_sig, list_version,
 				next_device_id, primary_device_id, intro_token, intro_token_ver, contact_hash, contact_token_ver)

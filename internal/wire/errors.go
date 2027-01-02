@@ -49,6 +49,7 @@ const (
 
 	// New in v2 (§14.2).
 	CodeRegistrationClosed Code = "registration_closed"
+	CodeInviteInvalid      Code = "invite_invalid"
 	CodeListConflict       Code = "list_conflict"
 	CodeDeviceNotReady     Code = "device_not_ready"
 	CodeSuiteUnsupported   Code = "suite_unsupported"
@@ -67,7 +68,7 @@ func (c Code) Status() int {
 	switch c {
 	case CodeUsernameTaken, CodeDeviceLimitReached, CodeListConflict, CodeDeviceNotReady, CodeConflict:
 		return http.StatusConflict
-	case CodeForbidden, CodeDeliveryRejected, CodeDeviceRevoked, CodeRegistrationClosed:
+	case CodeForbidden, CodeDeliveryRejected, CodeDeviceRevoked, CodeRegistrationClosed, CodeInviteInvalid:
 		return http.StatusForbidden
 	case CodeDeviceUnknown, CodeUserNotFound, CodeNotFound:
 		return http.StatusNotFound

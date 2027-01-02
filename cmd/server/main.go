@@ -56,7 +56,7 @@ func command(ctx context.Context, args []string) error {
 		return err
 	}
 	defer pool.Close()
-	cmd := &admincmd.Command{Store: db.New(pool), Stdout: os.Stdout, Stderr: os.Stderr}
+	cmd := &admincmd.Command{Store: db.New(pool), Stdout: os.Stdout, Stderr: os.Stderr, Host: settings.PublicHost()}
 	return cmd.Run(ctx, args[1:])
 }
 

@@ -26,16 +26,17 @@ type Mode string
 // The registration modes.
 const (
 	ModeOpen   Mode = "open"
+	ModeInvite Mode = "invite"
 	ModeClosed Mode = "closed"
 
 	// DefaultMode applies until the operator chooses one.
-	DefaultMode = ModeClosed
+	DefaultMode = ModeInvite
 )
 
 // ParseMode checks a mode name.
 func ParseMode(s string) (Mode, error) {
 	switch m := Mode(s); m {
-	case ModeOpen, ModeClosed:
+	case ModeOpen, ModeInvite, ModeClosed:
 		return m, nil
 	}
 	return "", errors.New("unknown registration mode")
