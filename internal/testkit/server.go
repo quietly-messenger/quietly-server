@@ -119,6 +119,9 @@ func (s *Server) Restart(t testing.TB) error {
 // Journal is the path of the journal.
 func (s *Server) Journal() string { return s.cfg.JournalFile }
 
+// SetJournal makes the next start use another journal, or none with "".
+func (s *Server) SetJournal(path string) { s.cfg.JournalFile = path }
+
 // Backup copies the whole database, and the function that it returns puts that
 // copy back in place of what is there then.
 func (s *Server) Backup(t testing.TB) (restore func()) {

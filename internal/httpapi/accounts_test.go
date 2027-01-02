@@ -567,8 +567,7 @@ func TestRestoreOnLinkedDevice(t *testing.T) {
 		return by.Call(http.MethodPost, "/v2/account/restore", restoreBody(l))
 	}
 
-	restore(pc, a.Next(t, nil, p.Entry(false), pc.Entry(true))).Want(t, 400, wire.CodeInvalidPayload) // the old primary stays
-	restore(pc, a.Next(t, nil, tablet.Entry(true))).Want(t, 400, wire.CodeInvalidPayload)             // somebody else becomes it
+	restore(pc, a.Next(t, nil, tablet.Entry(true))).Want(t, 400, wire.CodeInvalidPayload) // somebody else becomes the primary
 	stranger := testkit.NewDevice(t, s.URL, a, 4)
 	restore(stranger, a.Next(t, nil, stranger.Entry(true))).Want(t, 404, wire.CodeDeviceUnknown)
 	// Without the account key there is no restore.

@@ -184,7 +184,7 @@ func (j *Journal) Flush(ctx context.Context) error {
 		<-f.done
 		return f.err
 	}
-	f = &flush{done: make(chan struct{})}
+	f = &flush{done: make(chan struct{}), err: errors.New("journal: writing was interrupted")} // if it panics
 	j.next = f
 	j.nextMu.Unlock()
 

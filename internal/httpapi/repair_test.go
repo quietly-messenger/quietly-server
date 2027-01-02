@@ -116,7 +116,10 @@ func TestRepairAfterTheServerWentBack(t *testing.T) {
 		"own record missing":  {func(in *wire.Restore) { in.Records = in.Records[1:] }, 404, wire.CodeDeviceUnknown},
 		"no intro token":      {func(in *wire.Restore) { in.IntroToken = nil }, 400, wire.CodeInvalidPayload},
 		"no contact token":    {func(in *wire.Restore) { in.ContactToken = nil }, 400, wire.CodeInvalidPayload},
-		"version 0":           {func(in *wire.Restore) { in.ContactToken.Ver = 0 }, 400, wire.CodeInvalidPayload},
+		"intro version 0":     {func(in *wire.Restore) { in.IntroToken.Ver = 0 }, 400, wire.CodeInvalidPayload},
+		"short intro token":   {func(in *wire.Restore) { in.IntroToken.Token = in.IntroToken.Token[:31] }, 400, wire.CodeInvalidPayload},
+		"short contact hash":  {func(in *wire.Restore) { in.ContactToken.Hash = in.ContactToken.Hash[:31] }, 400, wire.CodeInvalidPayload},
+		"contact version 0":   {func(in *wire.Restore) { in.ContactToken.Ver = 0 }, 400, wire.CodeInvalidPayload},
 	} {
 		in := r.call()
 		c.change(in)

@@ -263,6 +263,7 @@ func device[T any, P interface {
 			a.fail(w, r, err)
 			return
 		}
+		defer c.Release()
 		in := P(new(T))
 		if err = decode(q.Body(), in); err == nil {
 			err = fn(r.Context(), c, in)
@@ -405,6 +406,7 @@ func (a *API) accountState(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
+	defer c.Release()
 	var start uint64
 	if v := r.URL.Query().Get("start"); v != "" {
 		if start, err = strconv.ParseUint(v, 10, 64); err != nil || start > math.MaxInt64 {

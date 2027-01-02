@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -34,6 +35,13 @@ func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 // what it read takes a row lock first, in the order account, then device.
 func (s *Store) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
 	return pgx.BeginFunc(ctx, s.pool, fn)
+}
+
+// IsBadValue reports whether the database refused what was to be stored: a value
+// out of range, or one that breaks a constraint.
+func IsBadValue(err error) bool {
+	var e *pgconn.PgError
+	return errors.As(err, &e) && (strings.HasPrefix(e.Code, "22") || strings.HasPrefix(e.Code, "23"))
 }
 
 // violated reports whether err is a unique violation of the named constraint.

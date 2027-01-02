@@ -305,13 +305,19 @@ func applyList(ctx context.Context, tx pgx.Tx, c *ListChange) error {
 // backup (§3.6).
 const resetJump = 100
 
+// usedUp is where the versions of the tokens begin anew with the next account
+// key. Nobody gets there but on purpose, and it must not outlive the key.
+const usedUp = 1 << 31
+
 func replaceIdentity(ctx context.Context, tx pgx.Tx, userID string, n *NewIdentity) error {
 	if err := tx.QueryRow(ctx, `
 		UPDATE accounts SET aik = $2,
-			intro_token = $3, intro_token_ver = COALESCE(NULLIF($6, 0), LEAST(intro_token_ver + $5, 4294967295)),
-			contact_hash = $4, contact_token_ver = COALESCE(NULLIF($7, 0), LEAST(contact_token_ver + $5, 4294967295))
+			intro_token = $3, intro_token_ver = CASE
+				WHEN $6::bigint > 0 THEN $6 WHEN intro_token_ver > $8::bigint THEN 1 ELSE intro_token_ver + $5::bigint END,
+			contact_hash = $4, contact_token_ver = CASE
+				WHEN $7::bigint > 0 THEN $7 WHEN contact_token_ver > $8 THEN 1 ELSE contact_token_ver + $5 END
 		WHERE user_id = $1 RETURNING intro_token_ver, contact_token_ver`,
-		userID, n.AIK, n.IntroToken, n.ContactHash, resetJump, int64(n.IntroTokenVer), int64(n.ContactTokenVer)).Scan(&n.IntroTokenVer, &n.ContactTokenVer); err != nil {
+		userID, n.AIK, n.IntroToken, n.ContactHash, resetJump, int64(n.IntroTokenVer), int64(n.ContactTokenVer), usedUp).Scan(&n.IntroTokenVer, &n.ContactTokenVer); err != nil {
 		return err
 	}
 	// No overlap: whoever had the old phone may have the tokens.

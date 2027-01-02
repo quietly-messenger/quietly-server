@@ -125,7 +125,7 @@ func (s *Service) PutDeviceList(ctx context.Context, c *reqauth.Caller, in *wire
 			Type: journal.List, UserID: cur.UserID, List: in.List, ListSig: in.Sig,
 			Records: allRecords(cur, next, in.Records),
 		},
-		charges: listCharges(cur.UserID, cur.AIK, byDevice(callerKey(c), "list")),
+		charges: charges("list", c.UserID, c.DeviceID, deviceChanges, keyLists),
 	}
 	return s.apply(ctx, cur, next, &db.ListChange{
 		List: listRow(in.SignedList, next), Add: newDevices(added, in.Records), Entry: s.note(ch, nil),
@@ -174,7 +174,7 @@ func (s *Service) PutIntroToken(ctx context.Context, c *reqauth.Caller, in *wire
 	}
 	ch := &change{
 		entry:   &journal.Entry{Type: journal.Intro, UserID: c.UserID, IntroToken: in.Token, IntroVer: in.Ver},
-		charges: tokenCharges(callerKey(c), "intro"),
+		charges: charges("intro", c.UserID, c.DeviceID, deviceChanges, keyTokens),
 	}
 	err := s.store.PutIntroToken(ctx, callerKey(c), in.Token, in.Ver, s.note(ch, nil))
 	return versionError(s.done(ctx, ch, err), staleVersion)
@@ -191,7 +191,7 @@ func (s *Service) PutContactToken(ctx context.Context, c *reqauth.Caller, in *wi
 			Type: journal.Contact, UserID: c.UserID, ContactHash: in.Hash, ContactVer: in.Ver,
 			StopPrevious: in.StopPrevious, Until: until.UnixMilli(),
 		},
-		charges: tokenCharges(callerKey(c), "contact"),
+		charges: charges("contact", c.UserID, c.DeviceID, deviceChanges, keyTokens),
 	}
 	err := s.store.PutContactToken(ctx, callerKey(c), in.Hash, in.Ver, in.StopPrevious, until, s.note(ch, nil))
 	return versionError(s.done(ctx, ch, err), staleVersion)
@@ -278,8 +278,13 @@ func (s *Service) Delete(ctx context.Context, c *reqauth.Caller, in *wire.Delete
 	return err
 }
 
-// Listed reports whether a device is in the current list.
-func (s *Service) Listed(ctx context.Context, userID string, deviceID uint16) bool {
-	_, _, err := s.store.DeviceForAuth(ctx, userID, deviceID)
-	return err == nil
+// Listed reports whether a device is still in the current list, and not another
+// one with its id.
+func (s *Service) Listed(ctx context.Context, c *reqauth.Caller) bool {
+	d, _, err := s.store.DeviceForAuth(ctx, c.UserID, c.DeviceID)
+	if err != nil {
+		return false
+	}
+	rec, err := account.ParseRecord(d.Record)
+	return err == nil && bytes.Equal(rec.DSK, c.Device.DSK)
 }

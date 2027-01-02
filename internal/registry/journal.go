@@ -27,6 +27,15 @@ func refused(format string, args ...any) error {
 // over an account. Tokens have no signature. What the database knows already is
 // skipped.
 func (s *Service) Replay(ctx context.Context, e *journal.Entry) (applied bool, err error) {
+	applied, err = s.replay(ctx, e)
+	if db.IsBadValue(err) {
+		// One entry must not keep the server from starting.
+		return false, refused("%v", err)
+	}
+	return applied, err
+}
+
+func (s *Service) replay(ctx context.Context, e *journal.Entry) (applied bool, err error) {
 	if !validUserID(e.UserID) {
 		return false, refused("malformed user id")
 	}
@@ -173,15 +182,22 @@ func (s *Service) replayReset(ctx context.Context, cur *stored, e *journal.Entry
 	if err != nil {
 		return false, refused("%v", err)
 	}
+	// The database may have some of the resets, or all of them and an older list.
+	resets := e.Resets
+	if i := slices.IndexFunc(keys, func(k []byte) bool { return bytes.Equal(k, cur.AIK) }); i >= 0 {
+		resets, keys = resets[i+1:], keys[i+1:]
+	}
+	if len(keys) == 0 {
+		return s.replayRest(ctx, cur, e)
+	}
 	earlier, err := s.earlierKeys(ctx, cur)
 	if err != nil {
 		return false, err
 	}
-	last := keys[len(keys)-1]
-	if slices.ContainsFunc(append(earlier, cur.AIK), func(k []byte) bool { return bytes.Equal(k, last) }) {
+	if slices.ContainsFunc(earlier, func(k []byte) bool { return bytes.Equal(k, keys[len(keys)-1]) }) {
 		return false, nil
 	}
-	out, err := s.verifyRestore(ctx, cur, e.Resets, keys, wire.SignedList{List: e.List, Sig: e.ListSig}, e.Records)
+	out, err := s.verifyRestore(ctx, cur, resets, keys, wire.SignedList{List: e.List, Sig: e.ListSig}, e.Records)
 	if wire.CodeOf(err) != "" {
 		return false, refused("%v", err)
 	}
@@ -191,10 +207,27 @@ func (s *Service) replayReset(ctx context.Context, cur *stored, e *journal.Entry
 	return s.replayChange(ctx, cur, out.List, &db.ListChange{
 		List: listRow(wire.SignedList{List: e.List, Sig: e.ListSig}, out.List), Add: newDevices(out.Added, e.Records),
 		NewIdentity: &db.NewIdentity{
-			AIK: out.Key, Resets: resetRows(e.Resets),
+			AIK: out.Key, Resets: resetRows(resets),
 			IntroToken: e.IntroToken, IntroTokenVer: e.IntroVer, ContactHash: e.ContactHash, ContactTokenVer: e.ContactVer,
 		},
 	})
+}
+
+// replayRest applies what came with a repair, if the account key is there
+// already.
+func (s *Service) replayRest(ctx context.Context, cur *stored, e *journal.Entry) (bool, error) {
+	applied, err := s.replayList(ctx, cur, e)
+	if err != nil {
+		return false, err
+	}
+	k := db.DeviceKey{UserID: e.UserID}
+	intro, err := tokenReplayed(s.store.PutIntroToken(ctx, k, e.IntroToken, e.IntroVer, nil), e.IntroVer, cur.IntroTokenVer)
+	if err != nil {
+		return false, err
+	}
+	// The tokens before it ended with the old key.
+	contact, err := tokenReplayed(s.store.PutContactToken(ctx, k, e.ContactHash, e.ContactVer, true, s.now(), nil), e.ContactVer, cur.ContactTokenVer)
+	return applied || intro || contact, err
 }
 
 func (s *Service) replayChange(ctx context.Context, cur *stored, next *account.List, c *db.ListChange) (bool, error) {

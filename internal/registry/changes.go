@@ -28,33 +28,45 @@ func (s *Service) UseJournal(j Journal) { s.journal = j }
 // without limits one account could fill the disk.
 const (
 	deviceChanges = 100 // of one kind, by one device
-	keyLists      = 300 // lists and restores under one account key
-	keyRestores   = 100
-	accountTokens = 1000 // of one kind, by all devices
+
+	// Under one account key. A reset brings new allowances: whoever had the old
+	// key cannot use up the next one's.
+	keyLists    = 300 // lists and restores
+	keyRestores = 100
+	keyTokens   = 1000 // of one kind
+
+	accountResets = 10
 )
 
 // change is a change of an account on its way through the database.
 type change struct {
-	entry   *journal.Entry
-	charges []quota.Charge
-	taken   time.Time // when the charges were taken, or zero
+	entry *journal.Entry
+	// charges are what it costs under the account key aik.
+	charges func(aik []byte) []quota.Charge
+	paid    []quota.Charge
+	at      time.Time // when they were paid
 }
 
-// listCharges are for a list or a restore under a key. A reset is not charged,
-// since an account has only a few in its life, and it brings a new allowance:
-// whoever had the old key cannot use up the next one's.
-func listCharges(userID string, aik []byte, by quota.Charge) []quota.Charge {
-	return []quota.Charge{by, {Key: fmt.Sprintf("lists %s %x", userID, sha256.Sum256(aik)), Limit: keyLists}}
+// charges makes a device pay and its account. An infected device must not use up
+// what the others need to remove it.
+func charges(kind, userID string, device uint16, each, all int64) func([]byte) []quota.Charge {
+	return func(aik []byte) []quota.Charge {
+		key := fmt.Sprintf("%s %s %x", kind, userID, keyHash(aik))
+		return []quota.Charge{{Key: fmt.Sprintf("%s %d", key, device), Limit: each}, {Key: key, Limit: all}}
+	}
 }
 
-// byDevice charges a device. An infected one must not use up what the others
-// need to remove it.
-func byDevice(k db.DeviceKey, kind string) quota.Charge {
-	return quota.Charge{Key: fmt.Sprintf("%s %s/%d", kind, k.UserID, k.DeviceID), Limit: deviceChanges}
+// restoreCharges do not count by device, since a fresh installation is always
+// another one. A restore is a list too.
+func restoreCharges(userID string) func([]byte) []quota.Charge {
+	return func(aik []byte) []quota.Charge {
+		key := fmt.Sprintf("%s %x", userID, keyHash(aik))
+		return []quota.Charge{{Key: "restore " + key, Limit: keyRestores}, {Key: "list " + key, Limit: keyLists}}
+	}
 }
 
-func tokenCharges(k db.DeviceKey, kind string) []quota.Charge {
-	return []quota.Charge{byDevice(k, kind), {Key: kind + " " + k.UserID, Limit: accountTokens}}
+func resetCharges(userID string) func([]byte) []quota.Charge {
+	return func([]byte) []quota.Charge { return []quota.Charge{{Key: "reset " + userID, Limit: accountResets}} }
 }
 
 // note is the db.Entry of a change. It is called inside the transaction, when
@@ -62,12 +74,13 @@ func tokenCharges(k db.DeviceKey, kind string) []quota.Charge {
 func (s *Service) note(c *change, fill func()) db.Entry {
 	return func(aik []byte) ([]byte, error) {
 		now := s.now()
-		if len(c.charges) > 0 {
-			if !s.changes.Take(now, 1, c.charges...) {
+		if c.charges != nil {
+			cost := c.charges(aik)
+			if !s.changes.Take(now, 1, cost...) {
 				// The allowance comes back bit by bit over the next day.
 				return nil, wire.RateLimited(time.Hour, "too many changes of this account today")
 			}
-			c.taken = now
+			c.paid, c.at = cost, now
 		}
 		if s.journal == nil {
 			return nil, nil
@@ -89,8 +102,8 @@ func (s *Service) done(ctx context.Context, c *change, err error) error {
 	if err == nil {
 		return s.settled(ctx)
 	}
-	if !c.taken.IsZero() {
-		s.changes.Return(s.now(), c.taken, 1, c.charges...)
+	if len(c.paid) > 0 {
+		s.changes.Return(s.now(), c.at, 1, c.paid...)
 	}
 	return err
 }
@@ -117,10 +130,4 @@ func (s *Service) Settle(ctx context.Context, userID string) error {
 func keyHash(aik []byte) []byte {
 	h := sha256.Sum256(aik)
 	return h[:]
-}
-
-// restoreCharge is by account key and not by device, since a fresh installation
-// is always another device.
-func restoreCharge(cur *stored) quota.Charge {
-	return quota.Charge{Key: fmt.Sprintf("restore %s %x", cur.UserID, keyHash(cur.AIK)), Limit: keyRestores}
 }

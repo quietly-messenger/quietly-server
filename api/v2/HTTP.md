@@ -138,7 +138,7 @@ With the versions and hashes a device notices that the server went back to an ol
 
 `{ "v", "list", "list_sig" }` from a linked device. A fresh installation adds `record`, `manifest`, `manifest_sig` and `one_time_prekeys`, and signs with the key in `record`.
 
-The device that signs the request has to be the primary of the list, and the old primary must not be in it. Repeating the same bytes succeeds. Errors: `list_conflict` (the account has another key or a newer list by now), `signature_invalid`, `invalid_payload`, `device_limit_reached`, `rate_limited` after 100 restores in a day.
+The device that signs the request has to be the primary of the list. Repeating the same bytes succeeds. Errors: `list_conflict` (the account has another key or a newer list by now), `signature_invalid`, `invalid_payload`, `device_limit_reached`, `rate_limited` after 100 restores in a day.
 
 **Repairing an account after the server went back** to an older state (§14.2) is the same call with the current list, unchanged, and what the server lacks:
 
@@ -165,11 +165,11 @@ Signed with the key in `record`, the record of the one new device.
   "intro_token": "b64(32)", "contact_token": { "hash": "b64(32)" } }
 ```
 
-`200`: `{ "v", "intro_token_ver": 101, "contact_token_ver": 102 }`. The new key is inside the statement. The server gives the new tokens versions that are 100 higher than the stored ones, because a fresh installation may not know the old ones. Earlier contact tokens stop working at once, without overlap. The wake token and the push endpoint went with the old devices. Repeating the same bytes succeeds.
+`200`: `{ "v", "intro_token_ver": 101, "contact_token_ver": 102 }`. The new key is inside the statement. The server gives the new tokens versions that are 100 higher than the stored ones (or begins at 1 if those were above 2^31), because a fresh installation may not know the old ones. Earlier contact tokens stop working at once, without overlap. The wake token and the push endpoint went with the old devices. Repeating the same bytes succeeds.
 
 Version and device ids in the list are not compared with the stored ones. The one device of the list signs the request.
 
-Errors: `list_conflict` (the account has another key by now), `signature_invalid`, `invalid_payload` (also for a key that the account had before), `forbidden` after 256 resets, `suite_unsupported`.
+Errors: `list_conflict` (the account has another key by now), `signature_invalid`, `invalid_payload` (also for a key that the account had before), `forbidden` after 256 resets, `rate_limited` after 10 resets and repairs in a day, `suite_unsupported`.
 
 ### `DELETE /v2/account`
 

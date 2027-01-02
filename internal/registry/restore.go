@@ -15,8 +15,8 @@ import (
 	"github.com/quietly-messenger/quietly-server/internal/wire"
 )
 
-// Restore serves POST /v2/account/restore: a device becomes the primary in
-// place of the old one. What authorises it is the account key's signature on the
+// Restore serves POST /v2/account/restore: a device becomes the primary, normally
+// in place of the old one. What authorises it is the account key's signature on the
 // list, which the recovery code gives (§3.5). Other linked devices stay or go as
 // the user chose.
 //
@@ -96,9 +96,6 @@ func (s *Service) tryRestore(ctx context.Context, in *wire.Restore, dev *account
 	if out.Signer.DeviceID != dev.DeviceID || !bytes.Equal(out.Signer.DSK, dev.DSK) {
 		return invalid("only the primary device of the new list can send it")
 	}
-	if err := s.checkDevices(cur.list, out.List); err != nil {
-		return err
-	}
 	c := &db.ListChange{List: listRow(in.SignedList, out.List), Add: newDevices(out.Added, records)}
 	for i := range c.Add {
 		// Devices that only come back upload their manifests themselves. A fresh
@@ -112,6 +109,9 @@ func (s *Service) tryRestore(ctx context.Context, in *wire.Restore, dev *account
 	}
 	ch := &change{entry: &journal.Entry{Type: journal.List, UserID: cur.UserID, List: in.List, ListSig: in.SignedList.Sig}}
 	if out.KeyChanged {
+		// The account had these devices already, so a limit that was lowered since
+		// does not count.
+		ch.charges = resetCharges(cur.UserID)
 		ch.entry.Type, ch.entry.Resets, ch.entry.Records = journal.Reset, in.Resets, records
 		ch.entry.IntroToken, ch.entry.IntroVer = in.IntroToken.Token, in.IntroToken.Ver
 		ch.entry.ContactHash, ch.entry.ContactVer = in.ContactToken.Hash, in.ContactToken.Ver
@@ -122,10 +122,13 @@ func (s *Service) tryRestore(ctx context.Context, in *wire.Restore, dev *account
 		}
 	} else {
 		ch.entry.Records = allRecords(cur, out.List, records)
-		ch.charges = listCharges(cur.UserID, cur.AIK, restoreCharge(cur))
+		ch.charges = restoreCharges(cur.UserID)
+		if err := s.checkDevices(cur.list, out.List); err != nil {
+			return err
+		}
 	}
 	c.Entry = s.note(ch, nil)
-	return s.apply(ctx, cur, out.List, c, ch)
+	return s.replace(ctx, cur, out.List, c, ch)
 }
 
 // lacking are the records of a request that the server needs: all of them with a
@@ -233,12 +236,12 @@ func (s *Service) tryReset(ctx context.Context, in *wire.Reset, dev *account.Dev
 		AIK: st.NewKey, Resets: resetRows(statement),
 		IntroToken: in.IntroToken, ContactHash: in.ContactToken.Hash,
 	}
-	ch := &change{entry: &journal.Entry{
+	ch := &change{charges: resetCharges(cur.UserID), entry: &journal.Entry{
 		Type: journal.Reset, UserID: cur.UserID, Resets: statement,
 		List: in.List, ListSig: in.SignedList.Sig, Records: []wire.Bytes{in.Record},
 		IntroToken: in.IntroToken, ContactHash: in.ContactToken.Hash,
 	}}
-	if err := s.apply(ctx, cur, next, &db.ListChange{
+	if err := s.replace(ctx, cur, next, &db.ListChange{
 		List:        listRow(in.SignedList, next),
 		Add:         []db.NewDevice{{Device: db.Device{ID: dev.DeviceID, Record: in.Record}, Manifest: m}},
 		NewIdentity: n,

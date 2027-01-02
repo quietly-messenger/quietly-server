@@ -3,12 +3,14 @@ package reqauth
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/quietly-messenger/quietly-crypto/account"
@@ -19,6 +21,9 @@ import (
 
 // Caller is an authenticated device of the current signed list.
 type Caller struct {
+	// Release ends the use of the device. Later calls do nothing.
+	Release func()
+
 	UserID   string
 	DeviceID uint16
 	Primary  bool
@@ -40,6 +45,24 @@ type Auth struct {
 	skew    time.Duration
 	nonces  *nonceCache
 	now     func() time.Time
+
+	// inUse keeps a device from being replaced by another one with the same id
+	// while a request of it is being served. Accounts share the locks.
+	inUse [256]sync.RWMutex
+}
+
+// Exclusive waits until no request of a device of the account is being served,
+// and keeps new ones waiting until release is called. After a reset or a
+// restore, a new device may have the id of an old one (§3.6).
+func (a *Auth) Exclusive(userID string) (release func()) {
+	l := a.lock(userID)
+	l.Lock()
+	return l.Unlock
+}
+
+func (a *Auth) lock(userID string) *sync.RWMutex {
+	h := sha256.Sum256([]byte(userID))
+	return &a.inUse[h[0]]
 }
 
 // New returns an Auth. hosts are the names under which clients reach this
@@ -162,7 +185,9 @@ func (a *Auth) Verify(q *Request, dsk []byte) error {
 	if err := a.VerifyKey(q, dsk); err != nil {
 		return err
 	}
-	device := q.UserID + "." + strconv.Itoa(int(q.DeviceID))
+	// By key and not by id, which a new device may have again.
+	key := sha256.Sum256(dsk)
+	device := string(key[:16])
 	switch a.nonces.add(a.now(), device, q.signed.Nonce) {
 	case nonceReplayed:
 		return wire.Errorf(wire.CodeNonceReplayed, "nonce replayed")
@@ -173,12 +198,31 @@ func (a *Auth) Verify(q *Request, dsk []byte) error {
 }
 
 // Authenticate reads and verifies a request of an existing device. Its key is
-// the one in the current signed list.
-func (a *Auth) Authenticate(w http.ResponseWriter, r *http.Request, bodyLimit int64) (*Caller, *Request, error) {
-	q, err := a.Read(r)
+// the one in the current signed list. The caller has to call Release when the
+// request is done and before writing an answer that does not fit into a buffer:
+// whoever reads slowly would hold up a reset.
+func (a *Auth) Authenticate(w http.ResponseWriter, r *http.Request, bodyLimit int64) (_ *Caller, _ *Request, err error) {
+	var q *Request
+	q, err = a.Read(r)
 	if err != nil {
 		return nil, nil, err
 	}
+	if r.ContentLength != 0 {
+		// The body of somebody unknown is not read.
+		if _, err := a.lookup(r.Context(), q); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := q.ReadBody(w, r, bodyLimit); err != nil {
+		return nil, nil, err
+	}
+	l := a.lock(q.UserID)
+	l.RLock()
+	defer func() {
+		if err != nil {
+			l.RUnlock()
+		}
+	}()
 	d, err := a.lookup(r.Context(), q)
 	if err != nil {
 		return nil, nil, err
@@ -187,14 +231,12 @@ func (a *Auth) Authenticate(w http.ResponseWriter, r *http.Request, bodyLimit in
 	if err != nil {
 		return nil, nil, fmt.Errorf("stored record: %w", err)
 	}
-	if err := q.ReadBody(w, r, bodyLimit); err != nil {
-		return nil, nil, err
-	}
 	if err := a.Verify(q, rec.DSK); err != nil {
 		return nil, nil, err
 	}
 	return &Caller{
-		UserID: q.UserID, DeviceID: q.DeviceID, Primary: d.Primary,
+		Release: sync.OnceFunc(l.RUnlock),
+		UserID:  q.UserID, DeviceID: q.DeviceID, Primary: d.Primary,
 		Device: &account.Device{UserID: rec.UserID, DeviceID: rec.DeviceID, Primary: d.Primary, DSK: rec.DSK, IDK: rec.IDK},
 	}, q, nil
 }

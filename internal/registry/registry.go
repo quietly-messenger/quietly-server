@@ -195,14 +195,33 @@ func (a *stored) expect(c *db.ListChange, next *account.List) {
 	}
 }
 
+// replace is apply for a restore or a reset, after which another device may have
+// the id of one that is gone. What the old one still asks is finished first, and
+// its connections are closed.
+func (s *Service) replace(ctx context.Context, cur *stored, next *account.List, c *db.ListChange, ch *change) error {
+	err := func() error {
+		defer s.auth.Exclusive(cur.UserID)()
+		return s.change(ctx, cur, next, c)
+	}()
+	return s.applied(ctx, ch, err)
+}
+
 // apply stores a list that was checked against cur. It fails if somebody else
 // changed the account in the meantime.
 func (s *Service) apply(ctx context.Context, cur *stored, next *account.List, c *db.ListChange, ch *change) error {
+	return s.applied(ctx, ch, s.change(ctx, cur, next, c))
+}
+
+func (s *Service) change(ctx context.Context, cur *stored, next *account.List, c *db.ListChange) error {
 	cur.expect(c, next)
-	err := s.store.ApplyList(ctx, c)
-	if err == nil {
-		s.changed(cur.UserID, c.List.Version, c.Remove)
+	if err := s.store.ApplyList(ctx, c); err != nil {
+		return err
 	}
+	s.changed(cur.UserID, c.List.Version, c.Remove)
+	return nil
+}
+
+func (s *Service) applied(ctx context.Context, ch *change, err error) error {
 	err = s.done(ctx, ch, err)
 	if errors.Is(err, db.ErrConflict) || errors.Is(err, db.ErrNotFound) {
 		return wire.Errorf(wire.CodeListConflict, "the account changed meanwhile")
