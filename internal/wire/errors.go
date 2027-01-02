@@ -42,6 +42,7 @@ const (
 	CodeDeviceLimitReached   Code = "device_limit_reached"
 	CodeForbidden            Code = "forbidden"
 	CodeUserNotFound         Code = "user_not_found"
+	CodeDeliveryRejected     Code = "delivery_rejected"
 	CodePayloadTooLarge      Code = "payload_too_large"
 	CodeRateLimited          Code = "rate_limited"
 	CodeInternalError        Code = "internal_error"
@@ -65,7 +66,7 @@ func (c Code) Status() int {
 	switch c {
 	case CodeUsernameTaken, CodeDeviceLimitReached, CodeListConflict, CodeDeviceNotReady, CodeConflict:
 		return http.StatusConflict
-	case CodeForbidden, CodeDeviceRevoked, CodeRegistrationClosed:
+	case CodeForbidden, CodeDeliveryRejected, CodeDeviceRevoked, CodeRegistrationClosed:
 		return http.StatusForbidden
 	case CodeDeviceUnknown, CodeUserNotFound, CodeNotFound:
 		return http.StatusNotFound

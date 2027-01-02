@@ -15,6 +15,8 @@ import (
 
 	"github.com/quietly-messenger/quietly-server/internal/db"
 	"github.com/quietly-messenger/quietly-server/internal/httpapi"
+	"github.com/quietly-messenger/quietly-server/internal/live"
+	"github.com/quietly-messenger/quietly-server/internal/mailbox"
 	"github.com/quietly-messenger/quietly-server/internal/registry"
 	"github.com/quietly-messenger/quietly-server/internal/reqauth"
 	"github.com/quietly-messenger/quietly-server/internal/settings"
@@ -26,6 +28,7 @@ type Server struct {
 	// Router serves /v2. Other routes may be added before it is used.
 	Router chi.Router
 	store  *db.Store
+	hub    *live.Hub
 }
 
 // New builds a server on a migrated database.
@@ -38,6 +41,23 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 		return nil, fmt.Errorf("read the server secret (are the migrations applied?): %w", err)
 	}
 
+	// The mailbox announces messages to the hub, and the hub acknowledges them
+	// at the mailbox.
+	var box *mailbox.Service
+	hub := live.New(live.Options{Ping: cfg.WSPing, Idle: cfg.WSIdle},
+		func(ctx context.Context, userID string, deviceID uint16, ids []string, gap int64) error {
+			return box.Ack(ctx, userID, deviceID, ids, gap)
+		}, nil)
+	box = mailbox.New(store, mailbox.Config{
+		TTL:              cfg.MessageTTL,
+		MaxJitter:        cfg.DeliveryJitter,
+		IntroPowBits:     cfg.IntroPowBits,
+		IntroPerHour:     cfg.IntroPerHour,
+		IntroQueueMax:    cfg.IntroQueueMax,
+		ContactPerMinute: cfg.ContactPerMinute,
+		ContactQueueMax:  cfg.ContactQueueMax,
+	}, func(userID string, deviceID uint16, e *wire.Envelope) { hub.Deliver(userID, deviceID, e) })
+
 	auth := reqauth.New(store, cfg.Hosts, cfg.AuthSkew)
 	reg := registry.New(store, auth, registry.Config{
 		PowSecret:    secret,
@@ -46,7 +66,7 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 		MaxDevices:   cfg.MaxDevices,
 		TokenOverlap: cfg.TokenOverlap,
 		UsernameHold: cfg.UsernameHold,
-	}, nil)
+	}, hub)
 	api := httpapi.New(httpapi.Options{
 		TrustedProxies:    cfg.TrustedProxies,
 		RequestsPerMinute: cfg.RequestsPerMinute,
@@ -54,16 +74,24 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 		Limits: wire.Limits{
 			MaxDevices:       cfg.MaxDevices,
 			TokenOverlapDays: int(cfg.TokenOverlap / (24 * time.Hour)),
+			MessageTTLDays:   int(cfg.MessageTTL / (24 * time.Hour)),
+			IntroPowBits:     cfg.IntroPowBits,
 		},
-	}, auth, reg, func(ctx context.Context) (registry.Mode, error) { return registry.CurrentMode(ctx, store) })
+	}, httpapi.Services{
+		Auth: auth, Registry: reg, Mailbox: box, Hub: hub,
+		Mode: func(ctx context.Context) (registry.Mode, error) { return registry.CurrentMode(ctx, store) },
+	})
 
-	s := &Server{Router: chi.NewRouter(), store: store}
+	s := &Server{Router: chi.NewRouter(), store: store, hub: hub}
 	api.Register(s.Router)
 	return s, nil
 }
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.Router.ServeHTTP(w, r) }
+
+// Close ends the WebSocket connections, which an HTTP shutdown does not do.
+func (s *Server) Close() { s.hub.Close() }
 
 // Run does the periodic work until ctx ends.
 func (s *Server) Run(ctx context.Context) {

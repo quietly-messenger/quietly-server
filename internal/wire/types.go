@@ -79,6 +79,8 @@ type PowParams struct {
 type Limits struct {
 	MaxDevices       int `json:"max_devices_per_account"`
 	TokenOverlapDays int `json:"token_overlap_days"`
+	MessageTTLDays   int `json:"message_ttl_days"`
+	IntroPowBits     int `json:"intro_pow_bits"`
 }
 
 // Pow is the solved registration proof of work.
@@ -222,6 +224,83 @@ type DeleteAccount struct {
 	V string `json:"v"`
 	DeleteStatement
 }
+
+// Tiers of an envelope: which delivery token the sender had (§11).
+const (
+	TierIntro   = "intro"
+	TierContact = "contact"
+)
+
+// Recipient names a device.
+type Recipient struct {
+	UserID   string `json:"user_id"`
+	DeviceID uint16 `json:"device_id"`
+}
+
+// IntroPow is the proof of work of a first-contact message (§11.2).
+type IntroPow struct {
+	TS    *uint64 `json:"ts"`
+	Nonce *uint64 `json:"nonce"`
+}
+
+// SubmitMessage is POST /v2/messages.
+type SubmitMessage struct {
+	V         string    `json:"v"`
+	Recipient Recipient `json:"recipient"`
+	Sealed    Bytes     `json:"sealed"`
+	Quiet     *bool     `json:"quiet"`
+	Pow       *IntroPow `json:"pow,omitempty"`
+}
+
+// MessageAccepted is the 202 of POST /v2/messages.
+type MessageAccepted struct {
+	V        string `json:"v"`
+	ID       string `json:"id"`
+	ServerTS int64  `json:"server_ts"`
+}
+
+// Envelope is a message as its recipient gets it.
+type Envelope struct {
+	V            string    `json:"v"`
+	ID           string    `json:"id"`
+	Recipient    Recipient `json:"recipient"`
+	Tier         string    `json:"tier"`
+	Quiet        bool      `json:"quiet"`
+	Sealed       Bytes     `json:"sealed"`
+	ServerTS     int64     `json:"server_ts"`
+	TTLExpiresAt int64     `json:"ttl_expires_at"`
+}
+
+// Gap tells a device that messages were refused because its queue was full
+// (§11.2). It is repeated until an ack names its id.
+type Gap struct {
+	ID      int64 `json:"id"`
+	Contact int   `json:"contact"`
+	Intro   int   `json:"intro"`
+	Since   int64 `json:"since"`
+	Until   int64 `json:"until"`
+}
+
+// Messages is the response to GET /v2/messages.
+type Messages struct {
+	V         string     `json:"v"`
+	Messages  []Envelope `json:"messages"`
+	Remaining int        `json:"remaining"`
+	Gap       *Gap       `json:"gap,omitempty"`
+}
+
+// AckMessages is POST /v2/messages/ack.
+type AckMessages struct {
+	V   string   `json:"v"`
+	IDs []string `json:"ids"`
+	Gap int64    `json:"gap,omitempty"`
+}
+
+// ProtocolVersion implements Versioned.
+func (r *SubmitMessage) ProtocolVersion() string { return r.V }
+
+// ProtocolVersion implements Versioned.
+func (r *AckMessages) ProtocolVersion() string { return r.V }
 
 // Versioned is implemented by every request body, so that one place checks v.
 type Versioned interface{ ProtocolVersion() string }

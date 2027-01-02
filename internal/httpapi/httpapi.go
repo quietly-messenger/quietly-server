@@ -16,6 +16,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/quietly-messenger/quietly-server/internal/live"
+	"github.com/quietly-messenger/quietly-server/internal/mailbox"
 	"github.com/quietly-messenger/quietly-server/internal/ratelimit"
 	"github.com/quietly-messenger/quietly-server/internal/registry"
 	"github.com/quietly-messenger/quietly-server/internal/reqauth"
@@ -37,20 +39,31 @@ type Options struct {
 	Limits            wire.Limits
 }
 
+// Services are the parts of the server that the routes lead to.
+type Services struct {
+	Auth     *reqauth.Auth
+	Registry *registry.Service
+	Mailbox  *mailbox.Service
+	Hub      *live.Hub
+	Mode     func(context.Context) (registry.Mode, error)
+}
+
 // API serves /v2.
 type API struct {
 	opts     Options
 	auth     *reqauth.Auth
 	registry *registry.Service
+	mailbox  *mailbox.Service
+	hub      *live.Hub
 	mode     func(context.Context) (registry.Mode, error)
 	requests *ratelimit.Limiter
 	lookups  *ratelimit.Limiter
 }
 
 // New builds the API.
-func New(opts Options, auth *reqauth.Auth, reg *registry.Service, mode func(context.Context) (registry.Mode, error)) *API {
+func New(opts Options, s Services) *API {
 	return &API{
-		opts: opts, auth: auth, registry: reg, mode: mode,
+		opts: opts, auth: s.Auth, registry: s.Registry, mailbox: s.Mailbox, hub: s.Hub, mode: s.Mode,
 		requests: ratelimit.New(float64(opts.RequestsPerMinute)/60, opts.RequestsPerMinute, trackedAddresses),
 		lookups:  ratelimit.New(float64(opts.LookupsPerHour)/3600, opts.LookupsPerHour, trackedAddresses),
 	}
@@ -82,6 +95,15 @@ func (a *API) Register(r chi.Router) {
 		r.Put("/account/contact-token", device(a, a.registry.PutContactToken))
 		r.Delete("/account", device(a, a.registry.Delete))
 		r.Get("/account/state", a.accountState)
+
+		// A signature here would name the sender; the delivery token counts
+		// instead (§11).
+		r.Post("/messages", a.submitMessage)
+		r.Get("/messages", a.fetchMessages)
+		r.Post("/messages/ack", device(a, func(ctx context.Context, c *reqauth.Caller, in *wire.AckMessages) error {
+			return a.mailbox.Ack(ctx, c.UserID, c.DeviceID, in.IDs, in.Gap)
+		}))
+		r.Get("/ws", a.websocket)
 	})
 }
 

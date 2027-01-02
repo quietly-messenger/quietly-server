@@ -114,6 +114,8 @@ func (s *Store) SpendChallenge(ctx context.Context, hash []byte, expires time.Ti
 func (s *Store) Cleanup(ctx context.Context, now time.Time) error {
 	for _, q := range []string{
 		`DELETE FROM spent_challenges WHERE expires_at < $1`,
+		`DELETE FROM envelopes WHERE expires_at < $1`,
+		`DELETE FROM intro_accepted WHERE expires_at < $1`,
 		`DELETE FROM old_contact_tokens WHERE valid_until < $1`,
 		`DELETE FROM username_reservations WHERE until < $1`,
 	} {

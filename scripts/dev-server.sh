@@ -59,6 +59,9 @@ go build -o "$tmp/quietly-server" ./cmd/server
 export SERVER_HOSTS="${SERVER_HOSTS:-localhost:$port,127.0.0.1:$port,10.0.2.2:$port}"
 export SERVER_ADDR="127.0.0.1:$port"
 export POW_DIFFICULTY="${POW_DIFFICULTY:-8}"
+export INTRO_POW_BITS="${INTRO_POW_BITS:-8}"
+export INTRO_PER_HOUR="${INTRO_PER_HOUR:-100000}"
+export CONTACT_PER_MINUTE="${CONTACT_PER_MINUTE:-100000}"
 export REQUESTS_PER_MINUTE="${REQUESTS_PER_MINUTE:-100000}"
 export BUNDLE_FETCH_PER_HOUR="${BUNDLE_FETCH_PER_HOUR:-100000}"
 "$tmp/quietly-server" &

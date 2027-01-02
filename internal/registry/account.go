@@ -277,3 +277,9 @@ func (s *Service) Delete(ctx context.Context, c *reqauth.Caller, in *wire.Delete
 	}
 	return nil
 }
+
+// Listed reports whether a device is in the current list.
+func (s *Service) Listed(ctx context.Context, userID string, deviceID uint16) bool {
+	_, _, err := s.store.DeviceForAuth(ctx, userID, deviceID)
+	return err == nil
+}
