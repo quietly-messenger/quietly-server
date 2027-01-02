@@ -26,7 +26,7 @@ Error codes that `PROTOCOL.md` does not name:
 
 | Code | HTTP | When |
 |---|---|---|
-| `conflict` | 409 | a token version or manifest id that does not follow the stored one; an account with this key exists or existed; an attachment part after completion, or completion while parts are missing |
+| `conflict` | 409 | a token version or manifest id that does not follow the stored one; an account with this key exists or existed; an attachment part after completion, or completion while parts are missing; a link field that was written already or comes too early; a push activation value that does not fit |
 | `not_found` | 404 | no such path; an attachment that is unknown, expired, unfinished (for a download) or called with a wrong write key |
 
 ## Shared parts
@@ -129,6 +129,21 @@ Both tokens have versions, and the same rule holds for both: exactly one higher,
 
 `{ "v", "list", "list_sig" }` from a linked device. A fresh installation adds `record`, `manifest`, `manifest_sig` and `one_time_prekeys`, and signs with the key in `record`.
 
+### `POST /v2/account/reset`
+
+Signed with the key in `record`, the record of the one new device.
+
+```json
+{ "v": "quietly/2", "reset": { "statement": "b64(4018)", "sig": "b64(3373)" },
+  "list": "…", "list_sig": "…", "record": "b64(3229)",
+  "manifest": "…", "manifest_sig": "…", "one_time_prekeys": [ … ],
+  "intro_token": "b64(32)", "contact_token": { "hash": "b64(32)" } }
+```
+
+`200`: `{ "v", "intro_token_ver": 2, "contact_token_ver": 3 }`. The new key is inside the statement. The server gives the new tokens the next versions, because a fresh installation may not know the old ones. Earlier contact tokens stop working at once, without overlap. The wake token and the push endpoint went with the old devices. Repeating the same bytes succeeds.
+
+Errors: `list_conflict` (the account has another key or list by now), `signature_invalid`, `invalid_payload` (also for a key that the account had before), `forbidden` after 256 resets, `suite_unsupported`.
+
 ### `DELETE /v2/account`
 
 `{ "v", "timestamp": ms, "sig": b64(3373) }`, where `sig` signs user id and timestamp with the account key. The timestamp may be five minutes off. Afterwards the account's devices get `device_revoked` with `"account_deleted": { "timestamp", "sig" }` in the error, which is the statement they can check (§3.7).
@@ -204,6 +219,18 @@ A wake comes for the first message that is not quiet, then after 15 minutes, 1 h
 `200`: `{ "v", "active": false }`. Register with the distributor using `vapid_key` from `GET /v2/server`. The server sends `{"type":"activate","value":"b64(32)"}` to the endpoint. Repeat the request with `"activation": "<that value>"` in addition, and the answer is `"active": true`. From then on the endpoint gets `{"type":"wake"}` and no wake socket is needed. Repeating the request without `activation` sends a new value as long as the subscription is not active; ten times per hour at most.
 
 `"endpoint": null` removes the subscription. `conflict`: this is not the value that was sent last, or it belongs to another subscription.
+
+## Linking a device
+
+The id of the mailbox is in the header `X-Quietly-Link: <b64(16)>`. Nothing is signed.
+
+| Call | |
+|---|---|
+| `PUT /v2/link/{field}` | `offer`, `hello`, `reveal`, `grant`, in this order. The body is the raw bytes. `204`, also for a repeat of the same bytes; `conflict` for other bytes or a field that is too early |
+| `GET /v2/link/{field}` | the raw bytes, or `not_found` as long as the field is not there. Ask again every two seconds |
+| `DELETE /v2/link` | `204`, always |
+
+The offer opens the mailbox, and five minutes later it is gone. `offer`, `hello` and `reveal` have at most 16 KiB each, the whole mailbox 256 KiB. One address can open 20 mailboxes per hour. A restart of the server loses open mailboxes; start again with a new code.
 
 ## Attachments
 

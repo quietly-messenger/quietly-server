@@ -18,6 +18,7 @@ import (
 
 	"github.com/quietly-messenger/quietly-server/internal/blobs"
 	"github.com/quietly-messenger/quietly-server/internal/db"
+	"github.com/quietly-messenger/quietly-server/internal/linkbox"
 	"github.com/quietly-messenger/quietly-server/internal/live"
 	"github.com/quietly-messenger/quietly-server/internal/mailbox"
 	"github.com/quietly-messenger/quietly-server/internal/ratelimit"
@@ -38,6 +39,9 @@ const trackedAddresses = 50_000
 // matters for them is the limit by bytes (§10.2); this one only keeps repeats
 // of small last parts from costing more than they should.
 const partsPerMinute = 1200
+
+// linksPerHour bounds new link mailboxes per source address (§14.2).
+const linksPerHour = 20
 
 // Options are the limits and public parameters of the HTTP layer.
 type Options struct {
@@ -67,18 +71,21 @@ type API struct {
 	hub      *live.Hub
 	blobs    *blobs.Service
 	wake     *wake.Service
+	link     *linkbox.Store
 	mode     func(context.Context) (registry.Mode, error)
 	requests *ratelimit.Limiter
 	lookups  *ratelimit.Limiter
+	links    *ratelimit.Limiter
 	parts    *ratelimit.Limiter
 }
 
 // New builds the API.
 func New(opts Options, s Services) *API {
 	return &API{
-		opts: opts, auth: s.Auth, registry: s.Registry, mailbox: s.Mailbox, hub: s.Hub, blobs: s.Blobs, wake: s.Wake, mode: s.Mode,
+		opts: opts, auth: s.Auth, registry: s.Registry, mailbox: s.Mailbox, hub: s.Hub, blobs: s.Blobs, wake: s.Wake, mode: s.Mode, link: linkbox.New(),
 		requests: ratelimit.New(float64(opts.RequestsPerMinute)/60, opts.RequestsPerMinute, trackedAddresses),
 		lookups:  ratelimit.New(float64(opts.LookupsPerHour)/3600, opts.LookupsPerHour, trackedAddresses),
+		links:    ratelimit.New(linksPerHour/3600.0, linksPerHour, trackedAddresses),
 		parts:    ratelimit.New(partsPerMinute/60.0, partsPerMinute, trackedAddresses),
 	}
 }
@@ -105,6 +112,7 @@ func (a *API) routes(r chi.Router) {
 	// The key that signs these is in the body (§14.1).
 	r.Post("/accounts", a.createAccount)
 	r.Post("/account/restore", a.restore)
+	r.Post("/account/reset", a.reset)
 
 	// First contact. A signature here would tell the server who looks for
 	// whom.
@@ -133,6 +141,11 @@ func (a *API) routes(r chi.Router) {
 	}))
 	r.Put("/devices/self/push", a.putPush)
 	r.Get("/wake", a.wakeSocket)
+
+	// The unguessable id of the mailbox is all it takes (§14.2).
+	r.Put("/link/{field}", a.putLink)
+	r.Get("/link/{field}", a.getLink)
+	r.Delete("/link", a.deleteLink)
 
 	// Not signed either, for the same reason as messages (§10.2).
 	r.Post("/attachments", a.createAttachment)
@@ -243,6 +256,21 @@ func (a *API) restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *API) reset(w http.ResponseWriter, r *http.Request) {
+	var in wire.Reset
+	q, err := a.selfSigned(w, r, &in)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	out, err := a.registry.Reset(r.Context(), q, &in)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	wire.WriteJSON(w, http.StatusOK, out)
 }
 
 // allowLookup meters one kind of first-contact lookup per source address.

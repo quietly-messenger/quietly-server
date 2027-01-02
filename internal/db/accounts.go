@@ -224,6 +224,21 @@ type ListChange struct {
 	// Remove names the devices that leave the list. Their prekeys, queues and
 	// tokens go with them in the same transaction (§3.3).
 	Remove []uint16
+	// NewIdentity is set for an identity reset (§3.6).
+	NewIdentity *NewIdentity
+}
+
+// NewIdentity replaces the account key and both delivery tokens. The versions
+// of the tokens go on counting.
+type NewIdentity struct {
+	AIK         []byte
+	Reset       Reset
+	IntroToken  []byte
+	ContactHash []byte
+
+	// Set by ApplyList.
+	IntroTokenVer   uint32
+	ContactTokenVer uint32
 }
 
 // ApplyList applies a list change, or returns ErrConflict or ErrNotFound.
@@ -259,7 +274,30 @@ func applyList(ctx context.Context, tx pgx.Tx, c *ListChange) error {
 			return err
 		}
 	}
-	return nil
+	if c.NewIdentity == nil {
+		return nil
+	}
+	return replaceIdentity(ctx, tx, c.UserID, c.NewIdentity)
+}
+
+func replaceIdentity(ctx context.Context, tx pgx.Tx, userID string, n *NewIdentity) error {
+	if err := tx.QueryRow(ctx, `
+		UPDATE accounts SET aik = $2,
+			intro_token = $3, intro_token_ver = intro_token_ver + 1,
+			contact_hash = $4, contact_token_ver = contact_token_ver + 1
+		WHERE user_id = $1 RETURNING intro_token_ver, contact_token_ver`,
+		userID, n.AIK, n.IntroToken, n.ContactHash).Scan(&n.IntroTokenVer, &n.ContactTokenVer); err != nil {
+		return err
+	}
+	// No overlap: whoever had the old phone may have the tokens.
+	if _, err := tx.Exec(ctx, `DELETE FROM old_contact_tokens WHERE user_id = $1`, userID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO identity_resets (user_id, seq, statement, sig)
+		SELECT $1, count(*) + 1, $2, $3 FROM identity_resets WHERE user_id = $1`,
+		userID, n.Reset.Statement, n.Reset.Sig)
+	return err
 }
 
 // PutIntroToken replaces the intro token if ver follows the stored version. A
