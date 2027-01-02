@@ -142,6 +142,7 @@ Two reviewers who had not written the draft went through it separately, one for 
 | The rewritten rules still lost messages, partly without an attacker: in one schedule 264 of 865 messages to a contact who was offline disappeared without a trace | §5.5: limit on the sending side; answers are repeated; an own start never replaces a session that works |
 | A forged receipt could make messages that a forger had caught disappear for good; an unanswered start every day filled the queue of a device that stays away; an invisible answer every minute showed when a phone was on | §5.5, §5.7, §9.3: receipts wait for confirmation, limits for repeats and answers |
 | After an operator restored a backup, accounts could be stuck for good | §14.2, §3.5: the server keeps a journal of signed account changes outside the database; versions may jump; devices repair what they can |
+| Limits for jumps of the list version let somebody with a leaked recovery code lock the owner's reset out at contacts for good | §3.3, §3.6: no limits; after a reset nobody compares numbers with the old key's list |
 | An identity reset left the thief's copied device keys working | §3.6: a reset replaces everything |
 | The linking digits could be matched by trying, and the contact list left the phone before they were compared | §12.1: commit and reveal, two steps |
 | The clean-up after a duress erase could destroy a healthy account | `CLIENT_SECURITY.md` §4.2 |
