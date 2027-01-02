@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Runs a throwaway home server for client development: plain HTTP on loopback,
-# cheap proofs of work, high limits, open registration.
+# cheap proofs of work, high limits, open registration, and local push endpoints.
 #
 #   scripts/dev-server.sh            listens on 127.0.0.1:8080
 #   PORT=9000 scripts/dev-server.sh
+#   REGISTRATION=invite scripts/dev-server.sh
 #
 # With DATABASE_URL it uses that database, which must be empty or a development
 # database. Otherwise it starts its own PostgreSQL from the locally installed
@@ -52,17 +53,23 @@ if [ -z "$(psql "$DATABASE_URL" -Atc "SELECT to_regclass('accounts')")" ]; then
 fi
 
 go build -o "$tmp/quietly-server" ./cmd/server
-"$tmp/quietly-server" admin registration open
+"$tmp/quietly-server" admin registration "${REGISTRATION:-open}"
 
 # The names under which clients reach this server. 10.0.2.2 is the host as the
 # Android emulator sees it; with "adb reverse" a phone uses localhost.
 export SERVER_HOSTS="${SERVER_HOSTS:-localhost:$port,127.0.0.1:$port,10.0.2.2:$port}"
 export SERVER_ADDR="127.0.0.1:$port"
+export ATTACHMENT_DIR="${ATTACHMENT_DIR:-$tmp/attachments}"
+export PUSH_ALLOW_INSECURE_DEV="${PUSH_ALLOW_INSECURE_DEV:-true}"
 export POW_DIFFICULTY="${POW_DIFFICULTY:-8}"
+export INTRO_POW_BITS="${INTRO_POW_BITS:-8}"
+export INTRO_PER_HOUR="${INTRO_PER_HOUR:-100000}"
+export CONTACT_PER_MINUTE="${CONTACT_PER_MINUTE:-100000}"
 export REQUESTS_PER_MINUTE="${REQUESTS_PER_MINUTE:-100000}"
 export BUNDLE_FETCH_PER_HOUR="${BUNDLE_FETCH_PER_HOUR:-100000}"
 "$tmp/quietly-server" &
 server=$!
+echo "operator commands: DATABASE_URL='$DATABASE_URL' SERVER_HOSTS='$SERVER_HOSTS' go run ./cmd/server admin invite create"
 trap 'kill $server 2>/dev/null; wait $server 2>/dev/null; stop' EXIT
 trap 'exit 0' INT TERM
 wait $server

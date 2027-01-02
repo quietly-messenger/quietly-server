@@ -1,5 +1,11 @@
 # Federation — first-cut design
 
+> **Off at the moment.** This describes protocol v1. The gateway delivered into
+> the v1 queues and was removed together with them; it is in the history of the
+> repository. The trust service and `internal/federation` are still here as the
+> starting point for the version on protocol v2
+> ([`api/v2/PROTOCOL.md`](../api/v2/PROTOCOL.md) §16), and are not deployed.
+
 `PROTOCOL.md` defers federation (§16 reserves only a `domain` field), so this is
 a **provisional design**, not a normative spec. It will be frozen (and the S2S
 domain strings moved into the shared `quietly-crypto/quietly` package) before

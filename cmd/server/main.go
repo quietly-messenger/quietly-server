@@ -56,7 +56,7 @@ func command(ctx context.Context, args []string) error {
 		return err
 	}
 	defer pool.Close()
-	cmd := &admincmd.Command{Store: db.New(pool), Stdout: os.Stdout, Stderr: os.Stderr}
+	cmd := &admincmd.Command{Store: db.New(pool), Stdout: os.Stdout, Stderr: os.Stderr, Host: settings.PublicHost()}
 	return cmd.Run(ctx, args[1:])
 }
 
@@ -88,33 +88,26 @@ func serve(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if cfg.V1TestRoutes {
-		slog.Warn("serving protocol v1 for local tests", "env", "V1_TEST_ROUTES")
-		v1, closeV1, err := v1Handler(ctx, pool)
-		if err != nil {
-			return err
-		}
-		defer closeV1()
-		srv.Router.Handle("/v1/*", v1)
-	}
 
 	tlsCfg, err := tlsconfig.FromEnv()
 	if err != nil {
 		return fmt.Errorf("tls: %w", err)
 	}
+	defer srv.Close()
 	go srv.Run(ctx)
 	return listen(ctx, cfg.Addr, srv, tlsCfg)
 }
 
 // listen serves until ctx ends. The timeouts bound slow and idle clients;
 // WebSocket handlers manage their own deadlines once they took the connection
-// over.
+// over, and attachments extend theirs while data moves.
 func listen(ctx context.Context, addr string, h http.Handler, tlsCfg *tls.Config) error {
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      2 * time.Minute,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 		TLSConfig:         tlsCfg,

@@ -9,7 +9,8 @@ func setenv(t *testing.T, env map[string]string) {
 	t.Helper()
 	base := map[string]string{
 		"SERVER_ADDR": "0.0.0.0:8080", "DATABASE_URL": "postgresql://x", "SERVER_HOSTS": "chat.example.org",
-		"LOG_LEVEL": "", "POW_DIFFICULTY": "", "TRUSTED_PROXIES": "", "V1_TEST_ROUTES": "", "MAX_DEVICES_PER_ACCOUNT": "",
+		"ATTACHMENT_DIR": "/var/lib/quietly/attachments", "ATTACHMENT_TTL_DAYS": "", "MESSAGE_TTL_DAYS": "", "ATTACHMENT_TOTAL_MB": "",
+		"LOG_LEVEL": "", "POW_DIFFICULTY": "", "TRUSTED_PROXIES": "", "PUSH_ALLOW_INSECURE_DEV": "", "MAX_DEVICES_PER_ACCOUNT": "",
 	}
 	for k, v := range env {
 		base[k] = v
@@ -31,7 +32,7 @@ func TestDefaultsAndHosts(t *testing.T) {
 	if s.TrustedProxies[0].String() != "10.0.0.0/8" || s.TrustedProxies[1].String() != "127.0.0.1/32" {
 		t.Errorf("proxies: %v", s.TrustedProxies)
 	}
-	if s.PowBits != 20 || s.MaxDevices != 5 || s.V1TestRoutes {
+	if s.PowBits != 20 || s.MaxDevices != 5 || s.PushInsecureDev {
 		t.Errorf("defaults: %+v", s)
 	}
 }
@@ -46,6 +47,9 @@ func TestBadValuesStopTheStart(t *testing.T) {
 		"MAX_DEVICES_PER_ACCOUNT": {"MAX_DEVICES_PER_ACCOUNT": "six"},
 		"TRUSTED_PROXIES":         {"TRUSTED_PROXIES": "proxy"},
 		"LOG_LEVEL":               {"LOG_LEVEL": "loud"},
+		"ATTACHMENT_DIR":          {"ATTACHMENT_DIR": ""},
+		"ATTACHMENT_TTL_DAYS":     {"ATTACHMENT_TTL_DAYS": "30"},
+		"ATTACHMENT_TOTAL_MB":     {"ATTACHMENT_TOTAL_MB": "50"},
 	} {
 		setenv(t, env)
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), name) {
@@ -54,14 +58,14 @@ func TestBadValuesStopTheStart(t *testing.T) {
 	}
 }
 
-// v1 has known weaknesses and hands its tokens to anyone, so it must be
-// impossible to offer it to the network.
-func TestV1OnlyOnLoopback(t *testing.T) {
+// Local push endpoints let any device reach into the server's own network, so
+// it must be impossible to allow them on a server that others can reach.
+func TestLocalPushOnlyOnLoopback(t *testing.T) {
 	for addr, ok := range map[string]bool{
 		"127.0.0.1:8080": true, "localhost:8080": true, "[::1]:8080": true,
 		"0.0.0.0:8080": false, ":8080": false, "[::]:8080": false, "192.168.1.5:8080": false, "203.0.113.5:8080": false,
 	} {
-		setenv(t, map[string]string{"SERVER_ADDR": addr, "V1_TEST_ROUTES": "true"})
+		setenv(t, map[string]string{"SERVER_ADDR": addr, "PUSH_ALLOW_INSECURE_DEV": "true"})
 		if _, err := Load(); (err == nil) != ok {
 			t.Errorf("%s: %v", addr, err)
 		}

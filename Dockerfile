@@ -1,4 +1,4 @@
-# Build the Quietly home server, trust service, or federation gateway.
+# Build the Quietly home server (or cmd/trust, which is not deployed yet).
 #
 #   docker build -t quietly-server --build-arg COMPONENT=server .
 #
@@ -14,7 +14,9 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/quietly-${COMPONEN
  && ln -s quietly-${COMPONENT} /out/quietly-app
 
 FROM alpine:3.20
-RUN adduser -D -u 10001 quietly
+RUN adduser -D -u 10001 quietly \
+ && install -d -o quietly -g quietly -m 0700 /var/lib/quietly/attachments
+# A new named volume takes over this directory with its owner.
 # The binary has its own name, so that the operator's commands read as
 # documented: docker compose exec server quietly-server admin ...
 COPY --from=build /out/ /usr/local/bin/

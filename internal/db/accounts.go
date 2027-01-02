@@ -78,9 +78,16 @@ func scanAccount(row pgx.Row) (*Account, error) {
 }
 
 // CreateAccount stores an account with its first device. It returns
-// ErrUsernameTaken or ErrIDReserved without side effects.
-func (s *Store) CreateAccount(ctx context.Context, a *Account, d *NewDevice) error {
+// ErrInviteInvalid, ErrUsernameTaken or ErrIDReserved without side effects.
+// inviteHash is the hash of the invite that pays for the account, or nil if
+// none is needed.
+func (s *Store) CreateAccount(ctx context.Context, a *Account, d *NewDevice, inviteHash []byte) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
+		if inviteHash != nil {
+			if err := useInvite(ctx, tx, inviteHash); err != nil {
+				return err
+			}
+		}
 		_, err := tx.Exec(ctx, `
 			INSERT INTO accounts (user_id, username, aik, list, list_sig, list_version,
 				next_device_id, primary_device_id, intro_token, intro_token_ver, contact_hash, contact_token_ver)
@@ -194,16 +201,7 @@ func (s *Store) identity(ctx context.Context, where, arg string) (*Identity, err
 			if err != nil {
 				return err
 			}
-			rows, err = tx.Query(ctx, `
-				SELECT statement, sig FROM identity_resets
-				WHERE user_id = $1 ORDER BY seq`, a.UserID)
-			if err != nil {
-				return err
-			}
-			out.Resets, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (x Reset, err error) {
-				err = r.Scan(&x.Statement, &x.Sig)
-				return x, err
-			})
+			out.Resets, err = resets(ctx, tx, a.UserID)
 			return err
 		})
 	if err != nil {
@@ -224,6 +222,21 @@ type ListChange struct {
 	// Remove names the devices that leave the list. Their prekeys, queues and
 	// tokens go with them in the same transaction (§3.3).
 	Remove []uint16
+	// NewIdentity is set for an identity reset (§3.6).
+	NewIdentity *NewIdentity
+}
+
+// NewIdentity replaces the account key and both delivery tokens. The versions
+// of the tokens go on counting.
+type NewIdentity struct {
+	AIK         []byte
+	Reset       Reset
+	IntroToken  []byte
+	ContactHash []byte
+
+	// Set by ApplyList.
+	IntroTokenVer   uint32
+	ContactTokenVer uint32
 }
 
 // ApplyList applies a list change, or returns ErrConflict or ErrNotFound.
@@ -259,7 +272,30 @@ func applyList(ctx context.Context, tx pgx.Tx, c *ListChange) error {
 			return err
 		}
 	}
-	return nil
+	if c.NewIdentity == nil {
+		return nil
+	}
+	return replaceIdentity(ctx, tx, c.UserID, c.NewIdentity)
+}
+
+func replaceIdentity(ctx context.Context, tx pgx.Tx, userID string, n *NewIdentity) error {
+	if err := tx.QueryRow(ctx, `
+		UPDATE accounts SET aik = $2,
+			intro_token = $3, intro_token_ver = intro_token_ver + 1,
+			contact_hash = $4, contact_token_ver = contact_token_ver + 1
+		WHERE user_id = $1 RETURNING intro_token_ver, contact_token_ver`,
+		userID, n.AIK, n.IntroToken, n.ContactHash).Scan(&n.IntroTokenVer, &n.ContactTokenVer); err != nil {
+		return err
+	}
+	// No overlap: whoever had the old phone may have the tokens.
+	if _, err := tx.Exec(ctx, `DELETE FROM old_contact_tokens WHERE user_id = $1`, userID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO identity_resets (user_id, seq, statement, sig)
+		SELECT $1, count(*) + 1, $2, $3 FROM identity_resets WHERE user_id = $1`,
+		userID, n.Reset.Statement, n.Reset.Sig)
+	return err
 }
 
 // PutIntroToken replaces the intro token if ver follows the stored version. A
@@ -342,6 +378,12 @@ func (s *Store) DeleteAccount(ctx context.Context, userID string, expectAIK []by
 		if _, err := tx.Exec(ctx, `DELETE FROM accounts WHERE user_id = $1`, userID); err != nil {
 			return err
 		}
+		// The files go with the next clean-up; until then nobody can read them.
+		if _, err := tx.Exec(ctx, `
+			UPDATE attachments SET upload_until = now() - interval '1 second', expires_at = now() - interval '1 second'
+			WHERE user_id = $1`, userID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO deleted_accounts (user_id, statement_ts, statement) VALUES ($1,$2,$3)`,
 			userID, statementTS, statement); err != nil {
@@ -355,12 +397,33 @@ func (s *Store) DeleteAccount(ctx context.Context, userID string, expectAIK []by
 	})
 }
 
-// Deletion returns the signed deletion statement of an account id, or
-// ErrNotFound if no such account was deleted.
-func (s *Store) Deletion(ctx context.Context, userID string) (ts int64, statement []byte, err error) {
-	err = s.pool.QueryRow(ctx, `SELECT statement_ts, statement FROM deleted_accounts WHERE user_id = $1`,
-		userID).Scan(&ts, &statement)
-	return ts, statement, notFound(err)
+// Deletion is what stays of a deleted account besides its reserved id.
+type Deletion struct {
+	TS        int64
+	Statement []byte
+	Resets    []Reset
+}
+
+// Deletion returns what stayed of an account id, or ErrNotFound if no such
+// account was deleted.
+func (s *Store) Deletion(ctx context.Context, userID string) (*Deletion, error) {
+	var d Deletion
+	err := s.pool.QueryRow(ctx, `SELECT statement_ts, statement FROM deleted_accounts WHERE user_id = $1`,
+		userID).Scan(&d.TS, &d.Statement)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	d.Resets, err = resets(ctx, s.pool, userID)
+	return &d, err
+}
+
+// resets returns the chain of account keys in order.
+func resets(ctx context.Context, q querier, userID string) ([]Reset, error) {
+	rows, err := q.Query(ctx, `SELECT statement, sig FROM identity_resets WHERE user_id = $1 ORDER BY seq`, userID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Reset])
 }
 
 // ErrNoManifest means that a device exists but has not uploaded prekeys yet.

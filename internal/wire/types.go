@@ -65,6 +65,7 @@ type ServerInfo struct {
 	Registration string    `json:"registration"`
 	Pow          PowParams `json:"pow"`
 	Limits       Limits    `json:"limits"`
+	VAPIDKey     Bytes     `json:"vapid_key"`
 	ServerTime   int64     `json:"server_time"`
 }
 
@@ -79,6 +80,11 @@ type PowParams struct {
 type Limits struct {
 	MaxDevices       int `json:"max_devices_per_account"`
 	TokenOverlapDays int `json:"token_overlap_days"`
+	MessageTTLDays   int `json:"message_ttl_days"`
+	IntroPowBits     int `json:"intro_pow_bits"`
+	AttMaxBytes      int `json:"att_max_bytes"`
+	AttPartBytes     int `json:"att_part_bytes"`
+	AttTTLDays       int `json:"att_ttl_days"`
 }
 
 // Pow is the solved registration proof of work.
@@ -112,6 +118,7 @@ type CreateAccount struct {
 	V            string `json:"v"`
 	Username     string `json:"username"`
 	Pow          Pow    `json:"pow"`
+	Invite       Bytes  `json:"invite,omitempty"` // the bytes of the code
 	AIK          Bytes  `json:"aik"`
 	Record       Bytes  `json:"record"`
 	IntroToken   Bytes  `json:"intro_token"`
@@ -200,6 +207,9 @@ type AccountState struct {
 	ListVersion     uint32 `json:"device_list_version"`
 	// StartCounter is the highest value stored before this request.
 	StartCounter uint64 `json:"start_counter"`
+	// PushActive says whether the server uses the push endpoint of this device.
+	// It forgets endpoints that the provider does not know any more.
+	PushActive bool `json:"push_active"`
 }
 
 // Restore is POST /v2/account/restore (§3.5). Record and the manifest fields
@@ -211,10 +221,43 @@ type Restore struct {
 	SignedManifest
 }
 
+// Reset is POST /v2/account/reset (§3.6): the old key hands the account over to
+// a new one and to a single new device.
+type Reset struct {
+	V     string         `json:"v"`
+	Reset ResetStatement `json:"reset"`
+	SignedList
+	Record Bytes `json:"record"`
+	SignedManifest
+	IntroToken   Bytes `json:"intro_token"`
+	ContactToken struct {
+		Hash Bytes `json:"hash"`
+	} `json:"contact_token"`
+}
+
+// ResetDone is the response to a reset. The versions of the new tokens go on
+// from those of the old ones, which a fresh installation does not know.
+type ResetDone struct {
+	V               string `json:"v"`
+	IntroTokenVer   uint32 `json:"intro_token_ver"`
+	ContactTokenVer uint32 `json:"contact_token_ver"`
+}
+
+// ProtocolVersion implements Versioned.
+func (r *Reset) ProtocolVersion() string { return r.V }
+
 // DeleteStatement is the account key's word that the account is deleted (§3.7).
 type DeleteStatement struct {
 	TimestampMs uint64 `json:"timestamp"`
 	Sig         Bytes  `json:"sig"`
+}
+
+// AccountDeleted goes with device_revoked when the account was deleted: the
+// statement, and the history of account keys that leads from any pinned key to
+// the one that signed it.
+type AccountDeleted struct {
+	DeleteStatement
+	Resets []ResetStatement `json:"resets"`
 }
 
 // DeleteAccount is DELETE /v2/account.
@@ -222,6 +265,140 @@ type DeleteAccount struct {
 	V string `json:"v"`
 	DeleteStatement
 }
+
+// Tiers of an envelope: which delivery token the sender had (§11).
+const (
+	TierIntro   = "intro"
+	TierContact = "contact"
+)
+
+// Recipient names a device.
+type Recipient struct {
+	UserID   string `json:"user_id"`
+	DeviceID uint16 `json:"device_id"`
+}
+
+// IntroPow is the proof of work of a first-contact message (§11.2).
+type IntroPow struct {
+	TS    *uint64 `json:"ts"`
+	Nonce *uint64 `json:"nonce"`
+}
+
+// SubmitMessage is POST /v2/messages.
+type SubmitMessage struct {
+	V         string    `json:"v"`
+	Recipient Recipient `json:"recipient"`
+	Sealed    Bytes     `json:"sealed"`
+	Quiet     *bool     `json:"quiet"`
+	Pow       *IntroPow `json:"pow,omitempty"`
+}
+
+// MessageAccepted is the 202 of POST /v2/messages.
+type MessageAccepted struct {
+	V        string `json:"v"`
+	ID       string `json:"id"`
+	ServerTS int64  `json:"server_ts"`
+}
+
+// Envelope is a message as its recipient gets it.
+type Envelope struct {
+	V            string    `json:"v"`
+	ID           string    `json:"id"`
+	Recipient    Recipient `json:"recipient"`
+	Tier         string    `json:"tier"`
+	Quiet        bool      `json:"quiet"`
+	Sealed       Bytes     `json:"sealed"`
+	ServerTS     int64     `json:"server_ts"`
+	TTLExpiresAt int64     `json:"ttl_expires_at"`
+}
+
+// Gap tells a device that messages were refused because its queue was full
+// (§11.2). It is repeated until an ack names its id.
+type Gap struct {
+	ID      int64 `json:"id"`
+	Contact int   `json:"contact"`
+	Intro   int   `json:"intro"`
+	Since   int64 `json:"since"`
+	Until   int64 `json:"until"`
+}
+
+// Messages is the response to GET /v2/messages.
+type Messages struct {
+	V         string     `json:"v"`
+	Messages  []Envelope `json:"messages"`
+	Remaining int        `json:"remaining"`
+	Gap       *Gap       `json:"gap,omitempty"`
+}
+
+// AckMessages is POST /v2/messages/ack.
+type AckMessages struct {
+	V   string   `json:"v"`
+	IDs []string `json:"ids"`
+	Gap int64    `json:"gap,omitempty"`
+}
+
+// CreateAttachment is POST /v2/attachments (§10.2).
+type CreateAttachment struct {
+	V         string `json:"v"`
+	Recipient string `json:"recipient"`
+	Size      int64  `json:"size"`
+	WriteHash Bytes  `json:"write_hash"`
+}
+
+// AttachmentCreated is the 201 of POST /v2/attachments.
+type AttachmentCreated struct {
+	V         string `json:"v"`
+	ID        Bytes  `json:"id"`
+	Parts     int    `json:"parts"`
+	PartBytes int    `json:"part_bytes"`
+	ExpiresAt int64  `json:"expires_at"`
+}
+
+// AttachmentParts is the response to GET /v2/attachments/parts.
+type AttachmentParts struct {
+	V        string `json:"v"`
+	Size     int64  `json:"size"`
+	Parts    int    `json:"parts"`
+	Have     []int  `json:"have"`
+	Complete bool   `json:"complete"`
+}
+
+// PutWake is PUT /v2/devices/self/wake. Without a hash it removes the token.
+type PutWake struct {
+	V    string `json:"v"`
+	Hash Bytes  `json:"hash"`
+}
+
+// PutPush is PUT /v2/devices/self/push. Without an endpoint it removes the
+// subscription. Activation is the value that came through the endpoint.
+type PutPush struct {
+	V          string  `json:"v"`
+	Endpoint   *string `json:"endpoint"`
+	P256DH     Bytes   `json:"p256dh"`
+	Auth       Bytes   `json:"auth"`
+	Activation Bytes   `json:"activation,omitempty"`
+}
+
+// PushState is the response to PUT /v2/devices/self/push.
+type PushState struct {
+	V      string `json:"v"`
+	Active bool   `json:"active"`
+}
+
+// ProtocolVersion implements Versioned.
+func (r *PutWake) ProtocolVersion() string { return r.V }
+
+// ProtocolVersion implements Versioned.
+func (r *PutPush) ProtocolVersion() string { return r.V }
+
+// ProtocolVersion implements Versioned.
+func (r *CreateAttachment) ProtocolVersion() string { return r.V }
+
+// ProtocolVersion implements Versioned.
+func (r *SubmitMessage) ProtocolVersion() string { return r.V }
+
+// ProtocolVersion implements Versioned.
+func (r *AckMessages) ProtocolVersion() string { return r.V }
 
 // Versioned is implemented by every request body, so that one place checks v.
 type Versioned interface{ ProtocolVersion() string }

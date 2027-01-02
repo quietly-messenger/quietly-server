@@ -16,9 +16,15 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/quietly-messenger/quietly-server/internal/blobs"
+	"github.com/quietly-messenger/quietly-server/internal/db"
+	"github.com/quietly-messenger/quietly-server/internal/linkbox"
+	"github.com/quietly-messenger/quietly-server/internal/live"
+	"github.com/quietly-messenger/quietly-server/internal/mailbox"
 	"github.com/quietly-messenger/quietly-server/internal/ratelimit"
 	"github.com/quietly-messenger/quietly-server/internal/registry"
 	"github.com/quietly-messenger/quietly-server/internal/reqauth"
+	"github.com/quietly-messenger/quietly-server/internal/wake"
 	"github.com/quietly-messenger/quietly-server/internal/wire"
 )
 
@@ -29,6 +35,14 @@ const maxBody = 256 << 10
 // trackedAddresses is how many source addresses the limiters remember.
 const trackedAddresses = 50_000
 
+// partsPerMinute bounds uploads of attachment parts per source address. What
+// matters for them is the limit by bytes (§10.2); this one only keeps repeats
+// of small last parts from costing more than they should.
+const partsPerMinute = 1200
+
+// linksPerHour bounds new link mailboxes per source address (§14.2).
+const linksPerHour = 20
+
 // Options are the limits and public parameters of the HTTP layer.
 type Options struct {
 	TrustedProxies    []netip.Prefix
@@ -37,52 +51,108 @@ type Options struct {
 	Limits            wire.Limits
 }
 
+// Services are the parts of the server that the routes lead to.
+type Services struct {
+	Auth     *reqauth.Auth
+	Registry *registry.Service
+	Mailbox  *mailbox.Service
+	Hub      *live.Hub
+	Blobs    *blobs.Service
+	Wake     *wake.Service
+	Mode     func(context.Context) (registry.Mode, error)
+}
+
 // API serves /v2.
 type API struct {
 	opts     Options
 	auth     *reqauth.Auth
 	registry *registry.Service
+	mailbox  *mailbox.Service
+	hub      *live.Hub
+	blobs    *blobs.Service
+	wake     *wake.Service
+	link     *linkbox.Store
 	mode     func(context.Context) (registry.Mode, error)
 	requests *ratelimit.Limiter
 	lookups  *ratelimit.Limiter
+	links    *ratelimit.Limiter
+	parts    *ratelimit.Limiter
 }
 
 // New builds the API.
-func New(opts Options, auth *reqauth.Auth, reg *registry.Service, mode func(context.Context) (registry.Mode, error)) *API {
+func New(opts Options, s Services) *API {
 	return &API{
-		opts: opts, auth: auth, registry: reg, mode: mode,
+		opts: opts, auth: s.Auth, registry: s.Registry, mailbox: s.Mailbox, hub: s.Hub, blobs: s.Blobs, wake: s.Wake, mode: s.Mode, link: linkbox.New(),
 		requests: ratelimit.New(float64(opts.RequestsPerMinute)/60, opts.RequestsPerMinute, trackedAddresses),
 		lookups:  ratelimit.New(float64(opts.LookupsPerHour)/3600, opts.LookupsPerHour, trackedAddresses),
+		links:    ratelimit.New(linksPerHour/3600.0, linksPerHour, trackedAddresses),
+		parts:    ratelimit.New(partsPerMinute/60.0, partsPerMinute, trackedAddresses),
 	}
 }
 
 // Register mounts the routes on r.
 func (a *API) Register(r chi.Router) {
 	r.Route("/v2", func(r chi.Router) {
-		r.Use(a.limitRequests)
-		r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+		r.NotFound(a.limit(a.requests)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			wire.WriteError(w, wire.Errorf(wire.CodeNotFound, "no such endpoint"))
-		})
-
-		r.Get("/server", a.serverInfo)
-
-		// The key that signs these is in the body (§14.1).
-		r.Post("/accounts", a.createAccount)
-		r.Post("/account/restore", a.restore)
-
-		// First contact. A signature here would tell the server who looks for
-		// whom.
-		r.Get("/users/{username}", a.userByName)
-		r.Get("/identity/{user_id}", a.userByID)
-		r.Get("/identity/{user_id}/devices/{device_id}/bundle", a.bundle)
-
-		r.Put("/device-list", device(a, a.registry.PutDeviceList))
-		r.Put("/devices/self/prekeys", device(a, a.registry.PutPrekeys))
-		r.Put("/account/intro-token", device(a, a.registry.PutIntroToken))
-		r.Put("/account/contact-token", device(a, a.registry.PutContactToken))
-		r.Delete("/account", device(a, a.registry.Delete))
-		r.Get("/account/state", a.accountState)
+		})).ServeHTTP)
+		// Parts do not count as ordinary requests, so that a large file does not
+		// block the sender's messages (§10.2).
+		r.With(a.limit(a.parts)).Put("/attachments/parts/{n}", a.putPart)
+		r.Group(a.routes)
 	})
+}
+
+// routes are the endpoints under the ordinary request limit.
+func (a *API) routes(r chi.Router) {
+	r.Use(a.limit(a.requests))
+
+	r.Get("/server", a.serverInfo)
+
+	// The key that signs these is in the body (§14.1).
+	r.Post("/accounts", a.createAccount)
+	r.Post("/account/restore", a.restore)
+	r.Post("/account/reset", a.reset)
+
+	// First contact. A signature here would tell the server who looks for
+	// whom.
+	r.Get("/users/{username}", a.userByName)
+	r.Get("/identity/{user_id}", a.userByID)
+	r.Get("/identity/{user_id}/devices/{device_id}/bundle", a.bundle)
+
+	r.Put("/device-list", device(a, a.registry.PutDeviceList))
+	r.Put("/devices/self/prekeys", device(a, a.registry.PutPrekeys))
+	r.Put("/account/intro-token", device(a, a.registry.PutIntroToken))
+	r.Put("/account/contact-token", device(a, a.registry.PutContactToken))
+	r.Delete("/account", device(a, a.registry.Delete))
+	r.Get("/account/state", a.accountState)
+
+	// A signature here would name the sender; the delivery token counts
+	// instead (§11).
+	r.Post("/messages", a.submitMessage)
+	r.Get("/messages", a.fetchMessages)
+	r.Post("/messages/ack", device(a, func(ctx context.Context, c *reqauth.Caller, in *wire.AckMessages) error {
+		return a.mailbox.Ack(ctx, c.UserID, c.DeviceID, in.IDs, in.Gap)
+	}))
+	r.Get("/ws", a.websocket)
+
+	r.Put("/devices/self/wake", device(a, func(ctx context.Context, c *reqauth.Caller, in *wire.PutWake) error {
+		return a.wake.PutWake(ctx, db.DeviceKey{UserID: c.UserID, DeviceID: c.DeviceID}, in.Hash)
+	}))
+	r.Put("/devices/self/push", a.putPush)
+	r.Get("/wake", a.wakeSocket)
+
+	// The unguessable id of the mailbox is all it takes (§14.2).
+	r.Put("/link/{field}", a.putLink)
+	r.Get("/link/{field}", a.getLink)
+	r.Delete("/link", a.deleteLink)
+
+	// Not signed either, for the same reason as messages (§10.2).
+	r.Post("/attachments", a.createAttachment)
+	r.Get("/attachments", a.getAttachment)
+	r.Delete("/attachments", a.deleteAttachment)
+	r.Get("/attachments/parts", a.attachmentParts)
+	r.Post("/attachments/complete", a.completeAttachment)
 }
 
 // fail answers with err. What is not a protocol error goes to the log, without
@@ -156,6 +226,7 @@ func (a *API) serverInfo(w http.ResponseWriter, r *http.Request) {
 	wire.WriteJSON(w, http.StatusOK, &wire.ServerInfo{
 		V: wire.Version, Suites: []uint16{wire.Suite}, Registration: string(mode),
 		Pow: *params, Limits: a.opts.Limits, ServerTime: time.Now().UnixMilli(),
+		VAPIDKey: a.wake.PushKey(),
 	})
 }
 
@@ -185,6 +256,21 @@ func (a *API) restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *API) reset(w http.ResponseWriter, r *http.Request) {
+	var in wire.Reset
+	q, err := a.selfSigned(w, r, &in)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	out, err := a.registry.Reset(r.Context(), q, &in)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	wire.WriteJSON(w, http.StatusOK, out)
 }
 
 // allowLookup meters one kind of first-contact lookup per source address.
@@ -258,14 +344,17 @@ func (a *API) accountState(w http.ResponseWriter, r *http.Request) {
 	wire.WriteJSON(w, http.StatusOK, out)
 }
 
-func (a *API) limitRequests(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !a.requests.Allow(a.sourceKey(r)) {
-			wire.WriteError(w, wire.RateLimited(time.Minute, "too many requests"))
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+// limit meters requests per source address.
+func (a *API) limit(l *ratelimit.Limiter) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !l.Allow(a.sourceKey(r)) {
+				wire.WriteError(w, wire.RateLimited(time.Minute, "too many requests"))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 // sourceKey is the key under which a client's address is metered: the IPv4

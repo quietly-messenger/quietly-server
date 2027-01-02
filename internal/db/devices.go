@@ -106,6 +106,7 @@ func (s *Store) Bundle(ctx context.Context, userID string, deviceID uint16, now 
 }
 
 type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 

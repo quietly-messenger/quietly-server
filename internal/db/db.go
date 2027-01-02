@@ -54,6 +54,7 @@ func notFound(err error) error {
 const (
 	settingMode      = "registration_mode"
 	settingPowSecret = "pow_secret"
+	settingPushKey   = "push_key"
 )
 
 func (s *Store) setting(ctx context.Context, name string) ([]byte, error) {
@@ -101,6 +102,12 @@ func (s *Store) PowSecret(ctx context.Context, candidate []byte) ([]byte, error)
 	return s.settingOnce(ctx, settingPowSecret, candidate)
 }
 
+// PushKey returns the key that identifies this server to push providers,
+// storing candidate as the key if there is none yet.
+func (s *Store) PushKey(ctx context.Context, candidate []byte) ([]byte, error) {
+	return s.settingOnce(ctx, settingPushKey, candidate)
+}
+
 // SpendChallenge records a challenge as used and reports whether it was fresh.
 // It commits by itself, so the proof stays spent whatever happens next (§13.4).
 func (s *Store) SpendChallenge(ctx context.Context, hash []byte, expires time.Time) (bool, error) {
@@ -114,7 +121,10 @@ func (s *Store) SpendChallenge(ctx context.Context, hash []byte, expires time.Ti
 func (s *Store) Cleanup(ctx context.Context, now time.Time) error {
 	for _, q := range []string{
 		`DELETE FROM spent_challenges WHERE expires_at < $1`,
+		`DELETE FROM envelopes WHERE expires_at < $1`,
+		`DELETE FROM intro_accepted WHERE expires_at < $1`,
 		`DELETE FROM old_contact_tokens WHERE valid_until < $1`,
+		`DELETE FROM invites WHERE expires_at < $1`,
 		`DELETE FROM username_reservations WHERE until < $1`,
 	} {
 		if _, err := s.pool.Exec(ctx, q, now); err != nil {

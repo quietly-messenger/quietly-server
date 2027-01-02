@@ -1,13 +1,11 @@
-# Quietly deployment: PostgreSQL + home server + trust service + gateway.
+# Quietly deployment: PostgreSQL + home server. docs/OPERATING.md has the
+# checklist for a server that others can reach.
 #
-#   docker compose up --build
+#   docker compose up -d --build
 #
-# TLS: the server binary supports TLS 1.3 directly via TLS_CERT_FILE /
-# TLS_KEY_FILE (mount your certificates), or put a TLS terminator (Caddy,
-# nginx) in front of `server`. Do not expose `server` in cleartext: PROTOCOL.md
-# §1 requires HTTPS. `trust` and `gateway` are internal-only here; the gateway
-# port is bound to localhost until a real federation deployment terminates TLS
-# in front of it.
+# TLS: put a TLS terminator such as nginx in front (deploy/nginx), or set
+# TLS_CERT_FILE and TLS_KEY_FILE and the server speaks TLS 1.3 itself. Do not
+# expose it in cleartext.
 services:
   postgres:
     image: postgres:16-alpine
@@ -54,61 +52,41 @@ services:
       POW_DIFFICULTY: ${POW_DIFFICULTY:-20}
       BUNDLE_FETCH_PER_HOUR: ${BUNDLE_FETCH_PER_HOUR:-60}
       REQUESTS_PER_MINUTE: ${REQUESTS_PER_MINUTE:-120}
+      MESSAGE_TTL_DAYS: ${MESSAGE_TTL_DAYS:-30}
+      DELIVERY_JITTER_MS: ${DELIVERY_JITTER_MS:-0}
+      INTRO_POW_BITS: ${INTRO_POW_BITS:-18}
+      INTRO_PER_HOUR: ${INTRO_PER_HOUR:-120}
+      INTRO_QUEUE_MAX: ${INTRO_QUEUE_MAX:-200}
+      CONTACT_PER_MINUTE: ${CONTACT_PER_MINUTE:-300}
+      CONTACT_QUEUE_MAX: ${CONTACT_QUEUE_MAX:-5000}
+      ATTACHMENT_DIR: /var/lib/quietly/attachments
+      ATTACHMENT_TTL_DAYS: ${ATTACHMENT_TTL_DAYS:-45}
+      ATTACHMENT_TOTAL_MB: ${ATTACHMENT_TOTAL_MB:-20480}
+      ATTACHMENT_RECIPIENT_DAILY_MB: ${ATTACHMENT_RECIPIENT_DAILY_MB:-2048}
+      ATTACHMENT_RECIPIENT_STORED_MB: ${ATTACHMENT_RECIPIENT_STORED_MB:-5120}
+      ATTACHMENT_ADDRESS_DAILY_MB: ${ATTACHMENT_ADDRESS_DAILY_MB:-2048}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      # Empty means the default of the server (see .env.example).
+      AUTH_SKEW_MS: ${AUTH_SKEW_MS:-}
+      POW_WINDOW_MS: ${POW_WINDOW_MS:-}
+      MAX_DEVICES_PER_ACCOUNT: ${MAX_DEVICES_PER_ACCOUNT:-}
+      TOKEN_OVERLAP_DAYS: ${TOKEN_OVERLAP_DAYS:-}
+      USERNAME_HOLD_DAYS: ${USERNAME_HOLD_DAYS:-}
+      ATTACHMENT_UNFINISHED_H: ${ATTACHMENT_UNFINISHED_H:-}
+      WS_PING_INTERVAL_S: ${WS_PING_INTERVAL_S:-}
+      WS_IDLE_TIMEOUT_S: ${WS_IDLE_TIMEOUT_S:-}
+      WAKE_PING_INTERVAL_S: ${WAKE_PING_INTERVAL_S:-}
+      WAKE_IDLE_TIMEOUT_S: ${WAKE_IDLE_TIMEOUT_S:-}
       TLS_CERT_FILE: ${TLS_CERT_FILE:-}
       TLS_KEY_FILE: ${TLS_KEY_FILE:-}
     volumes:
       - ${TLS_DIR:-./tls}:/etc/quietly/tls:ro
+      - attachments:/var/lib/quietly/attachments
     ports:
       - "${SERVER_PORT:-8080}:8080"
-
-  trust:
-    build:
-      context: .
-      args:
-        COMPONENT: trust
-    restart: unless-stopped
-    environment:
-      TRUST_PRIVATE_KEY: ${TRUST_PRIVATE_KEY:-}
-      TRUST_ADMIN_TOKEN: ${TRUST_ADMIN_TOKEN:?set TRUST_ADMIN_TOKEN for the trust service}
-      TRUST_STATE_PATH: /var/lib/quietly/trust-state.json
-      TRUST_ADDR: "0.0.0.0:8081"
-      TRUST_CERT_DAYS: ${TRUST_CERT_DAYS:-90}
-    volumes:
-      - trust_state:/var/lib/quietly
-    # Internal only: the CA is not reachable from outside the compose network.
-
-  gateway:
-    build:
-      context: .
-      args:
-        COMPONENT: gateway
-    restart: unless-stopped
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      trust:
-        condition: service_started
-    environment:
-      DATABASE_URL: ${DATABASE_URL}
-      TRUST_PUBLIC_KEY: ${TRUST_PUBLIC_KEY:-}
-      TRUST_URL: ${TRUST_URL:-http://trust:8081}
-      GATEWAY_ADDR: "0.0.0.0:8082"
-      # Same §15 envelope limits as the server (audit F-25).
-      MESSAGE_TTL_DAYS: ${MESSAGE_TTL_DAYS:-30}
-      SEALED_BLOB_MAX: ${SEALED_BLOB_MAX:-65536}
-      DELIVERY_JITTER_MS: ${DELIVERY_JITTER_MS:-0}
-      # Per-recipient limits, shared with the server (audit M5).
-      RECIPIENT_MESSAGES_PER_MINUTE: ${RECIPIENT_MESSAGES_PER_MINUTE:-60}
-      MAX_QUEUED_PER_DEVICE: ${MAX_QUEUED_PER_DEVICE:-2000}
-      # Per-peer delivery budget (audit F-03 residual).
-      S2S_REQUESTS_PER_MINUTE: ${S2S_REQUESTS_PER_MINUTE:-300}
-    ports:
-      # Localhost by default: terminate TLS in front before exposing to peers.
-      - "127.0.0.1:${GATEWAY_PORT:-8082}:8082"
 
 volumes:
   postgres_data:
     name: quietly_postgres_data
-  trust_state:
-    name: quietly_trust_state
+  attachments:
+    name: quietly_attachments

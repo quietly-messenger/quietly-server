@@ -275,3 +275,17 @@ func Register(t testing.TB, url, username string) *Device {
 	d.Call(http.MethodPost, "/v2/accounts", in).Want(t, http.StatusCreated, "")
 	return d
 }
+
+// DeleteStatement signs the deletion of the account with an account key.
+func (a *Account) DeleteStatement(t testing.TB, key *cryptocore.CompositePrivateKey, at time.Time) *wire.DeleteAccount {
+	t.Helper()
+	ts := uint64(at.UnixMilli())
+	sig := must[[]byte](t)(account.SignDelete(key, a.ID, ts))
+	return &wire.DeleteAccount{V: wire.Version, DeleteStatement: wire.DeleteStatement{TimestampMs: ts, Sig: sig}}
+}
+
+// DeleteAccount deletes the account from this device.
+func (d *Device) DeleteAccount() *Response {
+	d.t.Helper()
+	return d.Call(http.MethodDelete, "/v2/account", d.Acc.DeleteStatement(d.t, d.Acc.AIK, time.Now()))
+}

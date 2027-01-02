@@ -40,12 +40,37 @@ type Settings struct {
 	TokenOverlap time.Duration
 	UsernameHold time.Duration
 
+	MessageTTL       time.Duration
+	DeliveryJitter   time.Duration // random hold before a message is visible
+	IntroPowBits     int
+	IntroPerHour     int
+	IntroQueueMax    int
+	ContactPerMinute int
+	ContactQueueMax  int
+
+	// AttachmentDir holds the encrypted attachments. Only one server process
+	// may use it.
+	AttachmentDir       string
+	AttachmentTTL       time.Duration
+	AttachmentUploadTTL time.Duration // for an upload that is never completed
+	AttachmentDayBytes  int64         // received per recipient and day
+	AttachmentLiveBytes int64         // stored at once per recipient
+	AttachmentAddrBytes int64         // received per source address and day
+	AttachmentAllBytes  int64         // stored by the whole server
+
+	WSPing time.Duration
+	WSIdle time.Duration
+
+	WakePing time.Duration // on the wake socket
+	WakeIdle time.Duration
+	// WakeScan is how often the server looks for due wakes. Not a setting.
+	WakeScan time.Duration
+	// PushInsecureDev accepts push endpoints on plain HTTP and local addresses.
+	// It works only on a loopback address.
+	PushInsecureDev bool
+
 	RequestsPerMinute int
 	LookupsPerHour    int // each kind of first-contact lookup, per address
-
-	// V1TestRoutes serves protocol v1 next to v2 for client development. It
-	// works only on a loopback address.
-	V1TestRoutes bool
 }
 
 // reader collects every problem, so that an operator sees them all at once.
@@ -76,6 +101,11 @@ func (r *reader) number(name string, def, lo, hi int) int {
 	return n
 }
 
+// megabytes reads a size of at least lo.
+func (r *reader) megabytes(name string, def, lo int) int64 {
+	return int64(r.number(name, def, lo, 1<<30)) << 20
+}
+
 func (r *reader) flag(name string) bool {
 	v := os.Getenv(name)
 	if v == "" {
@@ -98,6 +128,17 @@ func list(name string) []string {
 	return out
 }
 
+// PublicHost is the name of this server in invite links: the first one in
+// SERVER_HOSTS, or "" if there is no valid one.
+func PublicHost() string {
+	r, s := &reader{}, &Settings{}
+	r.hosts(s)
+	if len(s.Hosts) == 0 {
+		return ""
+	}
+	return s.Hosts[0]
+}
+
 // Load reads and checks the configuration.
 func Load() (*Settings, error) {
 	r := &reader{}
@@ -114,15 +155,50 @@ func Load() (*Settings, error) {
 		TokenOverlap: days(r.number("TOKEN_OVERLAP_DAYS", 7, 0, 90)),
 		UsernameHold: days(r.number("USERNAME_HOLD_DAYS", 30, 0, 3650)),
 
+		MessageTTL:       days(r.number("MESSAGE_TTL_DAYS", 30, 1, 365)),
+		DeliveryJitter:   time.Duration(r.number("DELIVERY_JITTER_MS", 0, 0, 5000)) * time.Millisecond,
+		IntroPowBits:     r.number("INTRO_POW_BITS", 18, 1, pow.MaxDifficultyV2),
+		IntroPerHour:     r.number("INTRO_PER_HOUR", 120, 1, 1_000_000),
+		IntroQueueMax:    r.number("INTRO_QUEUE_MAX", 200, 1, 1_000_000),
+		ContactPerMinute: r.number("CONTACT_PER_MINUTE", 300, 1, 1_000_000),
+		ContactQueueMax:  r.number("CONTACT_QUEUE_MAX", 5000, 1, 1_000_000),
+
+		// The limits have room for an attachment of 100 MB, the daily one for four,
+		// because one source address gets a quarter of it.
+		AttachmentDir:       r.required("ATTACHMENT_DIR"),
+		AttachmentTTL:       days(r.number("ATTACHMENT_TTL_DAYS", 45, 1, 730)),
+		AttachmentUploadTTL: time.Duration(r.number("ATTACHMENT_UNFINISHED_H", 24, 1, 168)) * time.Hour,
+		AttachmentDayBytes:  r.megabytes("ATTACHMENT_RECIPIENT_DAILY_MB", 2048, 400),
+		AttachmentLiveBytes: r.megabytes("ATTACHMENT_RECIPIENT_STORED_MB", 5120, 100),
+		AttachmentAddrBytes: r.megabytes("ATTACHMENT_ADDRESS_DAILY_MB", 2048, 100),
+		AttachmentAllBytes:  r.megabytes("ATTACHMENT_TOTAL_MB", 20480, 100),
+
+		WSPing: time.Duration(r.number("WS_PING_INTERVAL_S", 30, 1, 3600)) * time.Second,
+		WSIdle: time.Duration(r.number("WS_IDLE_TIMEOUT_S", 90, 2, 7200)) * time.Second,
+
+		WakePing:        time.Duration(r.number("WAKE_PING_INTERVAL_S", 240, 1, 3600)) * time.Second,
+		WakeIdle:        time.Duration(r.number("WAKE_IDLE_TIMEOUT_S", 900, 2, 7200)) * time.Second,
+		WakeScan:        5 * time.Second,
+		PushInsecureDev: r.flag("PUSH_ALLOW_INSECURE_DEV"),
+
 		RequestsPerMinute: r.number("REQUESTS_PER_MINUTE", 120, 1, 1_000_000),
 		LookupsPerHour:    r.number("BUNDLE_FETCH_PER_HOUR", 60, 1, 1_000_000),
-
-		V1TestRoutes: r.flag("V1_TEST_ROUTES"),
 	}
 	r.addr(s)
 	r.hosts(s)
 	r.proxies(s)
 	r.level(s)
+	if s.WSIdle <= s.WSPing {
+		r.fail("WS_IDLE_TIMEOUT_S", "must be longer than WS_PING_INTERVAL_S")
+	}
+	if s.WakeIdle <= s.WakePing {
+		r.fail("WAKE_IDLE_TIMEOUT_S", "must be longer than WAKE_PING_INTERVAL_S")
+	}
+	// A message that waited until its last day may point to an attachment that
+	// was uploaded just before it.
+	if s.AttachmentTTL <= s.MessageTTL {
+		r.fail("ATTACHMENT_TTL_DAYS", "must be longer than MESSAGE_TTL_DAYS")
+	}
 	if len(r.errs) > 0 {
 		return nil, errors.Join(r.errs...)
 	}
@@ -143,8 +219,8 @@ func (r *reader) addr(s *Settings) {
 	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
 		r.fail("SERVER_ADDR", "port must be a number from 1 to 65535")
 	}
-	if s.V1TestRoutes && !loopback(host) {
-		r.fail("V1_TEST_ROUTES", "protocol v1 is for local tests only: SERVER_ADDR must be a loopback address such as 127.0.0.1:8080")
+	if s.PushInsecureDev && !loopback(host) {
+		r.fail("PUSH_ALLOW_INSECURE_DEV", "for local tests only: SERVER_ADDR must be a loopback address such as 127.0.0.1:8080")
 	}
 }
 
