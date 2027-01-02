@@ -158,7 +158,7 @@ size  field
 1     version = 0x02
 2     aik_alg
 16    user_id
-4     list_version        u32, grows by exactly 1
+4     list_version        u32, grows
 8     issued_at           u64 ms
 2     next_device_id      u16, never decreases
 1+n   username            length, then lower-case ASCII
@@ -168,16 +168,16 @@ size  field
       ascending by (device_id, suite), exactly one device marked primary
 ```
 
-Signed with `CompSign(AIK, "quietly/2 device-list", list)`. `username` and host name are written as `1+n`: a length byte and the bytes. The username follows v1 §15: 3 to 32 characters of `a-z`, `0-9` and `_`. The host name is the HOST of §14.1: lower case, only `a-z 0-9 . : [ ] -`, international names in their `xn--` form, with the port if it is not 443.
+Signed with `CompSign(AIK, "quietly/2 device-list", list)`. `username` and host name are written as `1+n`: a length byte and the bytes. The username follows v1 §15: 3 to 32 characters of `a-z`, `0-9` and `_`. The host name is the HOST of §14.1: lower case, only `a-z 0-9 . : [ ] -`, international names in their `xn--` form, with the port if it is not 443. `:443` is refused, so that one server has one spelling.
 
 A device exists only if it is in the current list. The server can withhold a list, but it cannot add, replace or hide a device inside one, nor attach a known account to another username.
 
-**Publishing.** `PUT /v2/device-list` is the only way to add or remove a device. It carries the list, its signature and the records of new devices, and the request is signed by the `DSK` of the **currently active primary device**. The only other calls that change the list are restore and reset (§3.5, §3.6), which need `AIK` too. The server applies a list only if `list_version` is exactly one higher than the stored one; a repeat of the stored list with identical bytes succeeds. A device stores a new list before it sends it and never signs two different lists with one version. Removed devices lose their prekeys, queue and live sockets in the same transaction. A removed linked device never had `AIK` and cannot put itself back. The primary re-signs a list that is older than `list_refresh_days`.
+**Publishing.** `PUT /v2/device-list` is the only way to add or remove a device. It carries the list, its signature and the records of new devices, and the request is signed by the `DSK` of the **currently active primary device**. The only other calls that change the list are restore and reset (§3.5, §3.6), which need `AIK` too. The server applies a list only if `list_version` is higher than the stored one, by at most 1000; a repeat of the stored list with identical bytes succeeds. A device signs a next list only after it has verified the signature of the current one under its own pinned `AIK`; otherwise it would sign whatever devices the server had put into its answer. It stores a new list before it sends it and never signs two different lists with one version. Normally the version grows by 1. It may jump, so that an account is not stuck when the operator had to restore a backup (§14.2). Removed devices lose their prekeys, queue and live sockets in the same transaction. A removed linked device never had `AIK` and cannot put itself back. The primary re-signs a list that is older than `list_refresh_days`.
 
 **Rules for a contact's client:**
 
 - Pin `AIK_pub`, and under that key the highest `list_version` and the list hash. Reject a lower version, or the same version with different bytes. Refuse a jump of more than 1000 versions and tell the user.
-- Refuse a list whose username or host name differs from the pinned one, whose `next_device_id` is lower, that contains a device id below the old `next_device_id` which the old list did not have, or that gives another record hash for the same device and suite. The server applies the same checks in `PUT /v2/device-list`, restore and reset. They hold across a reset too: `next_device_id` goes on counting.
+- Refuse a list whose username or host name differs from the pinned one, whose `next_device_id` is lower, that contains a device id below the old `next_device_id` which the old list did not have, or that gives another record hash for the same device and suite. The server applies the same checks in `PUT /v2/device-list`, restore and reset. They hold across a reset too: `list_version` and `next_device_id` go on counting, and no device id of the old list may be in the new one.
 - Send only to devices that are in the signed list **and** that the server still serves.
 - When a new list is accepted, delete the sessions, skipped keys and waiting envelopes of every device that is no longer in it, remember its id as removed, and refuse anything it sends later. The user's own devices do the same, which also stops `sync.*` from a removed device.
 - A new device under the pinned `AIK` is trusted without a question, and the chat shows one line saying that the contact added a device.
@@ -195,7 +195,7 @@ device_ident = LH("quietly/2 device-identity", aik_fp || u16 device_id || record
 
 There is one safety number per pair of **accounts**. It does not change when either side links or removes a device.
 
-- **QR code:** `0x02 || lower aik_fp || higher aik_fp`, 65 raw bytes. The scanning app computes both values itself and compares. This is the recommended check.
+- **QR code:** `0x02 || lower aik_fp || higher aik_fp`, 65 bytes, as base64url text without padding, because many QR libraries damage raw bytes. The scanning app computes both values itself and compares. This is the recommended check.
 - **Digits:** `h(0) = LH("quietly/2 safety-number", aik_fp)`, `h(i) = H(h(i-1) || aik_fp)`. The first 30 bytes of `h(5200)` are shown as six groups of five digits, lower `aik_fp` first. Each group is five bytes read as a big-endian number, modulo 100000, with leading zeros. That is 60 digits for the pair, as now, with about 100 bits per side.
 
 ### 3.5 Who holds the account key
@@ -214,9 +214,9 @@ mldsa_seed || ed25519_seed = HKDF-SHA256(code, Z32, info = "quietly/2 account-se
 **Restoring** works on a linked computer and on a fresh installation:
 
 1. **Find the account.** A linked computer knows its `user_id` and asks only for the code. A fresh installation asks for the server address, the **username** and the code, and fetches `GET /v2/users/{username}`. The code alone is not enough: `user_id` comes from the **first** account key (§3.1), so after a reset (§3.6) it cannot be computed from the current code.
-2. **Check before sending.** The device derives `AIK` from the code. It follows the reset chain from `user_id` to the current key as in §3.1, compares that key with the derived one, and checks that the list verifies under it and names this username and server. If the code gives an earlier key of the chain, the app says that this code has been replaced. If it gives none of them, the app says that code and username do not belong together. In both cases nothing is sent to the server.
+2. **Check before sending.** The device derives `AIK` from the code. It follows the reset chain from `user_id` to the current key as in §3.1, compares that key with the derived one, and checks that the list verifies under it and names this username and server. If the code gives an earlier key of the chain, the app says that this code has been replaced. If it gives none of them, the app says that code and username do not belong together, or that the server may have been set back to an old state (§14.2). In both cases nothing is sent to the server.
 3. **Choose the devices.** The app shows the other linked devices, and the user confirms which ones stay. This matters on a fresh installation, which has no older state to compare with: a server that hands out an old list could otherwise bring a removed device back. A linked computer also refuses a list older than its own.
-4. **Send** `POST /v2/account/restore` with list `n + 1`, in which this device is the primary and the old primary is gone. A fresh installation takes `next_device_id` as its id and adds its record and manifest; a linked computer keeps its id and keys.
+4. **Send** `POST /v2/account/restore` with a new list, in which this device is the primary and the old primary is gone. Nobody who restores can know whether the list at hand is the newest. Therefore the new list has the version and the `next_device_id` of the higher of the lists at hand **plus 100**. Contacts who have seen newer lists then still accept this one, and no id is used twice. A fresh installation takes the old `next_device_id` + 99 as its id. It adds its record and manifest; a linked computer keeps its id and keys.
 
 The request is signed by the device's own `DSK`; what authorises it is the `AIK` signature on the list. It takes effect at once. All devices get a notice, contacts see only a grey "changed a device" line, and the safety number stays. The code restores identity and username, not messages.
 
@@ -235,10 +235,10 @@ The request is signed by the device's own `DSK`; what authorises it is the `AIK`
 A **reset** replaces everything, not only the account key:
 
 - a new code and `AIK`; the old code is void, and the reset is not sent before the app has shown the new one;
-- a new device: next `device_id`, new `DSK`, `IDK` and prekeys; the new list contains only it, and all other devices have to be linked again, since the user may not know which one is the problem;
+- a new device: next `device_id` (for a device that did not hold `AIK` before, with the steps of 100 from §3.5), new `DSK`, `IDK` and prekeys; the new list contains only it, and all other devices have to be linked again, since the user may not know which one is the problem;
 - new intro, contact and wake tokens; all sessions deleted.
 
-`POST /v2/account/reset` carries `CompSign(AIK_old, "quietly/2 identity-reset", user_id || u16 aik_alg || AIK_old_pub || AIK_new_pub || H(new list))`, the new list, record and manifest. The server refuses a reset that would make the chain longer than `max_resets` or repeat an earlier key. It applies it as compare-and-swap on the old key's fingerprint and the list version, and from then on refuses anything signed with the old key. It keeps all reset statements and returns them with the identity, so that anyone can follow the chain.
+`POST /v2/account/reset` carries `CompSign(AIK_old, "quietly/2 identity-reset", user_id || u16 aik_alg || AIK_old_pub || AIK_new_pub || H(new list))`, the new list, record and manifest. The server refuses a reset that would make the chain longer than `max_resets` or repeat an earlier key. It applies it only if the stored key is the old one and the list version is higher, as for a list, and from then on refuses anything signed with the old key. It gives the new intro and contact token the version 100 after the stored one and returns both numbers, since a fresh installation does not know them. It keeps all reset statements and returns them with the identity, so that anyone can follow the chain.
 
 A device that does not hold `AIK` yet, such as a new phone after a theft, first does steps 1 and 2 of §3.5 with the old code.
 
@@ -365,13 +365,15 @@ offset  size  field
 
 Until `A` decrypts a reply, **every** message it sends in this session has type 0x01 with the same first 2864 bytes and a growing `n`. If the first one is late or lost, a later one starts the session.
 
-That works only while `B` still has the private prekeys, so an unanswered session has a short life. A type 0x01 message MUST be accepted by the server within `unanswered_session_h` of the bundle fetch. After that `A` first drains its queue. If no reply came, it stops **sending** in the session but keeps it for decryption (§5.5), fetches a new bundle, starts a session with the next `generation`, and sends again what §5.7 says. It does this by itself if something is waiting for an answer, without the user writing again. As long as the contact has not accepted the request, this happens at most three times, after 1, 3 and 9 days.
+That works only while `B` still has the private prekeys, so an unanswered session has a short life. A type 0x01 message MUST be accepted by the server within `unanswered_session_h` of the bundle fetch. After that `A` first drains its queue. If no reply came, it stops **sending** in the session but keeps it for decryption, and chooses again by §5.5. That leads back to a confirmed session if there is one, and otherwise to a new bundle and a start with the next `generation`, in which it sends again what §5.7 says. It does this by itself if something is waiting for an answer, without the user writing again.
+
+To a device that has never confirmed a session, `A` starts at most four times, whoever triggers it: at first, and 1, 3 and 9 days after the first start. After that, messages wait, the app says "not accepted yet", and a further start follows only when the user writes or presses "try again", at most once in 7 days.
 
 ### 5.3 Responder
 
 1. Open the sealed blob (§7). It names a sender `user_id` and `device_id`, which nobody has proved yet.
 2. If a session with this device already has this `EK_A_pub`, check that the first 2864 bytes equal the stored ones and decrypt with that session. Do not run the handshake again.
-3. Take `device_ident_A` from the pinned list. If the sender or device is unknown, or the value differs from the one in the message, fetch the sender's identity once. Lookups caused by incoming messages are limited to `incoming_lookups_per_hour` in all, of which non-contacts get at most half and ids that turn out not to exist at most three, and are skipped for blocked accounts. An envelope over the limit, or for which the directory cannot be reached, is parked and retried, oldest first, for up to 7 days; at most `requests_max` are parked, and the request list shows "unknown sender, waiting".
+3. Take `device_ident_A` from the pinned list. If the sender or device is unknown, or the value differs from the one in the message, fetch the sender's identity once. Lookups caused by incoming messages are limited to `incoming_lookups_per_hour` in all, of which non-contacts get at most half and ids that turn out not to exist at most three, and are skipped for blocked accounts. An envelope over the limit, or for which the directory cannot be reached, is parked on the device, acknowledged, and retried, oldest first, for up to 7 days; at most `requests_max` are parked, and the request list shows "unknown sender, waiting".
 4. After the fetch:
    - same `AIK`, value now matches: continue;
    - same `AIK`, value still differs: **refuse** the message;
@@ -425,34 +427,43 @@ Each session has a `generation`: 1 for the first, and one more than the highest 
 |---|---|
 | **proven** | this device has decrypted a message in it |
 | **confirmed** | `peer_confirmed` is set (§5.4): a 0x03 decrypted for the initiator, a 0x02 for the responder |
-| **set aside** | this device or the peer declared it broken (§5.6), or it waited too long for confirmation (see below), and nothing has been decrypted in it since |
+| **set aside** | this device or the peer declared it broken (§5.6), and no message has been decrypted in it since |
 | **receive-only** | it comes from a restored old copy of the store (§5.6); this is for good |
 
-To send, a device first picks the best of its **proven** sessions that are not receive-only. The first difference in this order decides:
+The client keeps two more values **for each peer device**, and they survive the deletion of sessions:
 
-1. confirmed before not confirmed;
-2. not set aside before set aside;
-3. higher `generation`;
-4. smaller `TH`.
+- `ever_confirmed`: a confirmed session with this device exists or existed. It never goes back.
+- `waiting_since`: when this device first sent something in any session that the peer started and has not confirmed. Any confirmation clears it.
 
-If it has started a session itself that is not proven yet, not set aside and not older than `unanswered_session_h`, it uses that one instead when there is no proven session, when the best one is set aside, or when the best one has a lower `generation`. Of several such sessions it takes the one with the highest `generation`. If nothing is left, it starts a new session.
+To send, a device goes through these steps and takes the first session that fits:
 
-So nobody stays on a session that the other side never received. When two people write to each other at the same moment, each first answers in the session it could read; both sessions become confirmed, and then both sides choose the same one. A first message alone never moves a conversation that already has a confirmed session, whatever its `generation` and `TH`, because rule 1 comes first: only someone with the sender's ML-KEM key can confirm.
+1. **The best proven session**, if it is not set aside and may be used. An unconfirmed one may be used only if `ever_confirmed` is not set and `waiting_since` is not older than `unanswered_session_h`.
+2. **Its own newest start** (highest `generation`) that is not proven and not set aside, if it is not older than `unanswered_session_h` (§5.2).
+3. **The best confirmed session**, even if it is set aside, if step 2 failed only because the start is too old. Anyone can make a device believe that a good session is broken, and an unanswered start can also mean that the peer is offline.
+4. **A new session** that it starts, within the limits of §5.2.
 
-**Waiting for confirmation.** A responder that has sent in an unconfirmed session for `unanswered_session_h` without it becoming confirmed sets it aside. It then uses or starts a session of its own, within the repeat limits of §5.2, and sends again in it what it had sent in the one set aside. Without this, a forged first message from somebody who has not written yet would swallow every answer for good.
+Receive-only sessions are never used. "Best" means, and the first difference decides: confirmed before not confirmed; not set aside before set aside; higher `generation`; smaller `TH`.
+
+So nobody stays on a session that the other side never received, and a session that works is never left because of a start of one's own: whoever starts over sets the others aside first (§5.6). When two people write to each other at the same moment, each first answers in the session it could read; both sessions become confirmed, and then both sides choose the same one. A first message alone never moves a conversation that has had a confirmed session, whatever its `generation` and `TH`: only someone with the sender's ML-KEM key can confirm. And without any confirmed session, somebody who forges first messages can catch the answers for one day at most, even with a new forged message every day, because `waiting_since` belongs to the device and not to a session.
 
 **Confirming quickly.** Two answers are sent in the session they answer, even if another one is chosen for sending:
 
 - A responder that decrypts a type 0x01 message in a session that is not confirmed sends an empty `ack` (§9.2) of type 0x03 there if it has another proven session with that device or holds content from this one (below). This is true for any `generation` and again for later 0x01 messages, since an earlier `ack` may have been lost.
-- An initiator that decrypts a 0x03 and has nothing to send in that session sends one `ack` of type 0x02 per fetch. That confirms the session for the responder.
+- An initiator that decrypts a 0x03 and has nothing to send in that session sends an `ack` of type 0x02. That confirms the session for the responder. An `ack` of either kind can get lost, so as long as the session is not confirmed and the reason holds, the responder repeats its own 1 hour, then 6 hours, then 24 hours after the one before, and then stops.
 
-An `ack` goes only to accepted contacts and to the user's own devices. A responder sends at most one per session and hour and `acks_per_day` per peer device; an initiator at most one per session and minute. Both wait for the random delay of a delivery receipt (§9.3), so that an `ack` shows no more about when a phone is active than a receipt does. Nothing else answers an `ack`, so there is no loop.
+An `ack` goes only to accepted contacts and to the user's own devices, and never into a receive-only session. Each side sends at most one per session and hour and `acks_per_day` per peer device; several messages that arrive together get one. What a limit stops is put off and not dropped, and the session with the newest message goes first. Both wait for the random delay of a delivery receipt (§9.3), so that an `ack` shows no more about when a phone is active than a receipt does. Nothing else answers an `ack`, so there is no loop.
 
-**Holding.** If a confirmed session with that device exists, or ever existed (this mark is kept like the highest generation), content from a session that is not confirmed is held until the session is confirmed. `sync.*`, `hello`, `ident` and the mark `rs` (§5.6) **always** wait for confirmation, since their effect lasts: a forged `sync.contact` could replace the keys of all contacts on a new device. There is one exception: the token of a held `hello` may be used for sending in that same session.
+**Holding.** If `ever_confirmed` is set, content from a session that is not confirmed is held until the session is confirmed. `sync.*`, `hello`, `ident`, `rcpt` and the mark `rs` (§5.6) **always** wait for confirmation, since their effect lasts: a forged `sync.contact` could replace the keys of all contacts on a new device, and a forged `rcpt` would keep messages that a forger caught from being sent again. There is one exception: the token of a held `hello` may be used for sending in that same session.
 
-After 24 hours without confirmation, held `text` and `media` are shown with the mark "sender not confirmed", without delivery receipt, download or clickable links; if confirmation comes later, the mark goes and the receipt is sent. Everything else is never processed without confirmation. Held content outlives its session, at most `held_max` messages per peer device, oldest dropped first, and is deleted after `message_ttl_days`. Without these rules someone who breaks X25519 in the future could take over an old conversation by starting a new session.
+After 24 hours without confirmation, held `text` and `media` are shown with the mark "sender not confirmed", without delivery receipt, download or clickable links; if confirmation comes later, the mark goes and the receipt is sent. Everything else is never processed without confirmation. At most `held_max` messages are held for each session, oldest dropped first, and none longer than `message_ttl_days`. When a session is deleted, only held `text` and `media` stay, until they have been shown, and at most `held_max` per peer device for all deleted sessions together. Nothing of it had a receipt, so the real sender sends it again (§5.7).
 
-**Keeping.** Sessions that are not chosen stay for decryption and go after `message_ttl_days`. Per peer device there are at most `max_sessions_per_device` confirmed and as many that are not confirmed. When a group is full, the one in which nothing was decrypted for the longest time goes, but never the session chosen for sending and never the one whose message is being processed. For a session of our own that is not proven, the time of its start counts. The two groups are counted apart, so that forged first messages cannot push out a confirmed session, nor old confirmed sessions a new one.
+**Therefore a device sends at most `held_max` messages, receipts included, in a session of its own before it is confirmed.** The rest waits, shown as "sending", and goes out after the confirmation. Otherwise a long monologue to somebody who is offline would overflow there without a trace.
+
+Without these rules someone who breaks X25519 in the future could take over an old conversation by starting a new session.
+
+**Keeping.** Sessions that are not chosen stay for decryption and go after `message_ttl_days`. Per peer device there are at most `max_sessions_per_device` of each kind: confirmed ones, unconfirmed ones that the peer started, and own starts that nobody has answered. When a group is full, the one in which nothing was decrypted for the longest time goes, but never the session chosen for sending and never the one whose message is being processed. For an own start the time of its bundle fetch counts. The groups are counted apart, so that forged first messages push out nothing but each other.
+
+**Clock.** The ages in §5 come from this device's own clock. A stored time more than 5 minutes in the future means that the clock was wrong: the period then counts as over, and when a group is full, such a session counts as the oldest. For deletion by age, the client replaces such a time with the current one. Before it deletes anything by age, it also looks at the difference between its clock and the server's time, which it measures whenever an answer arrives. If that is more than a day, it deletes nothing by age and tells the user. Private prekeys (§4.4), skipped message keys and sessions that are not chosen are the exception, because a server could otherwise keep them alive with a false time.
 
 ### 5.6 Recovering a broken session
 
@@ -464,25 +475,32 @@ After 24 hours without confirmation, held `text` and `media` are shown with the 
 
 Starts of kind a and b that no message of the user triggered count towards `recovery_per_day`, and only those. The replacement of a recovery session that expired (§5.2) does not count.
 
-In cause a, only a message that decrypts in a **confirmed** session interrupts the row. Envelopes that were already processed (same envelope id, same SHA-256 of `sealed`, or a message key already used) are acknowledged and not counted. The names on an envelope that does not decrypt are not proved, so anyone can cause a, and an immediate reaction would tell them who is a contact; that is the reason for the delay. Until the new session starts, the old one stays in use.
+In cause a, only a message that decrypts in a **confirmed** session interrupts the row, and the row starts at 0 again after starting over. Envelopes that were already processed (same envelope id, same SHA-256 of `sealed`, or a message key already used) are acknowledged and not counted. The list of processed envelopes decides first: after many skipped keys, the ratchet can no longer tell an old message from one that is out of reach. The names on an envelope that does not decrypt are not proved, so anyone can cause a, and an immediate reaction would tell them who is a contact; that is the reason for the delay. Until the new session starts, the old one stays in use.
 
 **Starting over.** The device sets aside all its sessions with that peer device and starts a new generation. In cause c, sessions from a restored old copy become receive-only instead: another message in them would use a key and nonce a second time.
 
-Every type 0x01 message of the new session carries `"rs": true` in the common fields (§9.1), not only the first, which may be lost. If that session expires without an answer, the next one carries it too. If there is nothing to send, a `reset` carries it. When the peer has confirmed the session, it acts on the mark once: it sets aside every session with that device in which it had decrypted something before the first 0x01 of this one. The order is stored with the sessions.
+Every type 0x01 message of the new session carries `"rs": true` in the common fields (§9.1), not only the first, which may be lost. If that session expires without an answer, every later start carries it too, until a session with this device is confirmed. If there is nothing to send, a `reset` carries it. The receiver acts on the mark once, as soon as the session is confirmed on its side: it sets aside every session with that device in which it had decrypted something before the first 0x01 of this one. The order is stored with the sessions. It also forgets, for messages without a receipt, that they were sent in own sessions that are not confirmed: the peer may have restored a store that does not hold them any more.
 
 A session stops being set aside as soon as a message decrypts in it for the first time. A very late message can therefore bring a dead session back; that costs at most one more recovery. Making "set aside" final would be worse: the two sides could then settle on different sessions.
 
 ### 5.7 Sending again
 
-Delivery is tracked per recipient **device**, together with the sessions in which each message was sent to it. Whenever the session chosen for sending is confirmed, and also when a new session is started or takes over from one that was set aside, the device sends in it whatever it has sent to that peer device only in other sessions:
+Delivery is tracked per recipient **device**, together with the sessions in which each message was sent to it. Whenever the session chosen for sending is confirmed, and also when a new session is started or takes over from one that was set aside or deleted, the device sends in it whatever it has sent to that peer device only in other sessions:
 
 - `text` and `media` that are not older than `message_ttl_days` and have no receipt from it;
-- `edit`, `del`, `react` and `sync.*` of the same period;
+- `edit`, `del`, `react` and `sync.*` of the same period without a receipt from it (§9.3);
 - its current `hello`.
 
-So every message goes at most once into each session. The rule looks at messages and not at generations, because a switch can also lead to an older or equal one.
+The rule looks at messages and not at generations, because a switch can also lead to an older or equal one. Every message goes once into each session, with two exceptions:
 
-Messages keep their id, and the receiver drops repeats by it (§9.1). A repeat of a `text` or `media` in another session is receipted again, because the first receipt may have been lost.
+- **Peer stays away.** From the second start in a row that nobody answered, a start repeats at most `repeat_max` messages that were sent elsewhere before, the newest first. The rest goes out after the confirmation. Messages that were never sent are not affected. Otherwise one old tablet in a device list would fill its queue with repeats.
+- **Lost inside a working session.** If a message has no receipt while a **later** one in the same confirmed session has had one for 24 hours, it is sent there again, at most once a day and three times in all.
+
+A message that a full queue refused (§11.2) counts as not sent to that device and goes out after the next envelope which that queue accepts.
+
+Sending again means a new envelope with a new message key and the same message `id`. Only a retry after a network error sends the same bytes.
+
+Messages keep their id, and the receiver drops repeats by it (§9.1). It remembers ids for `id_memory_days`, also of messages that were deleted, so that a repeat does not bring one back: a repeat can be sent after 30 days and then wait for 30 more. The sender does not repeat a message that it has deleted for everyone, only the `del`. A message counts as received only once it did not have to be held: a copy from a confirmed session replaces one that is shown as "sender not confirmed". Repeats are receipted again, because the first receipt may have been lost (§9.3).
 
 ---
 
@@ -637,7 +655,9 @@ Content is UTF-8 JSON inside the ratchet, after unpadding. It is parsed only aft
 
 `re` is such a reference plus `"q"`, the first 80 characters of the original. The quote travels with the reply because a newly linked device has no history to look the original up in. It is shown as the sender's quotation; when the original is present locally, the local copy is shown instead.
 
-Edits, deletions, reactions and receipts for a message that has not arrived yet are kept for `message_ttl_days`, at most `pending_refs_max` per contact, and applied when it does. The edit window compares the `server_ts` of the two envelopes, so a phone that was locked for days still accepts a timely edit; for own copies the same rule uses their own envelopes. "Own messages only" is checked against the **authenticated sender account**, never against a field in the content.
+Edits, deletions and reactions for a message that has not arrived yet are kept for `message_ttl_days`, at most `pending_refs_max` per contact, and applied when it does. When there is no room, the oldest goes. A newly linked device has no history, so most of them refer to messages that never come; `del` has a place of its own, because a lost one would show a deleted text. All get a receipt. One that refers to a message which this device deleted is not kept.
+
+The edit window compares the `ts` inside the two contents, which both come from the sender. The server's times would refuse an honest edit that was delayed or sent again (§5.7). So the sender's own client enforces the window; the receiver checks the two times and always shows the mark "edited". "Own messages only" is checked against the **authenticated sender account**, never against a field in the content.
 
 ### 9.3 Delivery status
 
@@ -646,11 +666,20 @@ Status comes from end-to-end receipts. The server-side receipt tokens of v1 §12
 | State | Meaning |
 |---|---|
 | sending | not accepted by the server yet |
-| sent | accepted for at least one of the recipient's devices |
+| sent | the server took it for at least one of the recipient's devices; with the intro token this is no promise (§11.2) |
 | delivered | a device of the recipient decrypted and stored it |
 | read | not in the first version |
 
-Delivery receipts are sent only to accepted contacts, only for `text` and `media` that decrypted and were new, in batches after a random delay of up to `receipt_delay_max_s`, or spread over `receipt_spread_s` when many became due at once after unlocking. They are never sent for reactions, edits, deletions, duplicates or anything that failed, since those let a stranger or a contact silently probe when a phone is active. Read receipts are defined for later. The first version neither sends nor shows them; when they come, they are mutual and off by default.
+Delivery receipts go only to accepted contacts and own devices. For `text` and `media` they are sent in batches after a random delay of up to `receipt_delay_max_s`, or spread over `receipt_spread_s` when many became due at once after unlocking. A receipt goes to the device that sent the envelope; that device tells the user's other devices with `sync.rcpt`. Only receipts that came from a **contact's** device for `text` and `media` are passed on. A receipt from an own device never changes the status that is shown, and is never passed on. Nothing that failed gets one. When the user accepts a request (§9.6), the texts that it contained get theirs.
+
+`edit`, `del`, `react` and `sync.*` get receipts too, so that a change of session does not repeat a month of them (§5.7). The interface does not show these.
+
+- **Own devices** get a receipt for every `sync.*`, in batches like those for `text`.
+- **Contacts** get the ids of `edit`, `del` and `react`, and of every repeat, along with the next `rcpt` that goes out for a new `text` or `media` anyway. If there is none, one goes out for them after a random time of up to `quiet_receipt_h`. If that time ends while the app is locked, a new random delay of up to an hour starts at the next unlock. An immediate receipt would let a contact probe silently when a phone is active.
+
+A receipt says that the message is dealt with for good: applied, kept for a message that has not arrived yet (§9.2), or without effect, such as an `edit` with a lower `rev`.
+
+Read receipts are defined for later. The first version neither sends nor shows them; when they come, they are mutual and off by default.
 
 While the recipient's app is locked nothing is decrypted, so a message stays at "sent" until they unlock.
 
@@ -695,7 +724,7 @@ The object is uploaded in parts of `att_part_bytes` (512 KiB), which fits the 1 
 | Call | Authorised by | Notes |
 |---|---|---|
 | `POST /v2/attachments` | recipient's **contact** token (§11) | `{ "recipient", "size", "write_hash" }` → `{ "id", "parts" }`; `id` is 32 random bytes from the server |
-| `PUT /v2/attachments/parts/{n}` | `X-Quietly-Write-Key` | exact part length; repeating a part replaces it until completion |
+| `PUT /v2/attachments/parts/{n}` | `X-Quietly-Write-Key` | `n` counts from 0; exact part length; repeating a part replaces it until completion |
 | `GET /v2/attachments/parts` | write key | which parts are there, to resume |
 | `POST /v2/attachments/complete` | write key | checks that every part is there; repeating it is allowed; later parts get `409` |
 | `GET /v2/attachments` | the unguessable `id` | `Range` supported; unknown, unfinished and expired all give `404` |
@@ -706,11 +735,11 @@ The object id travels in the header `X-Quietly-Object`, not in the path, because
 - `size` MUST be a length that §10.1 can produce and at most `att_max_bytes`. This makes padding enforced here as well.
 - A part is written to a temporary file, synced and renamed under a lock on the object. A finished object never changes.
 - Parts have their own limit by bytes and their own read timeout. They do not count as ordinary requests, so a large file does not block the sender's messages.
-- Received bytes are charged to the recipient's daily and live quotas and to the source address, each address getting at most a quarter of a recipient's daily quota (counted as in §11). The number of unfinished uploads per recipient is limited.
+- Received bytes are charged to the recipient's daily and live quotas and to the source address, each address getting at most a quarter of a recipient's daily quota (counted as in §11). Unfinished uploads are limited per recipient and per source address (§17); one counts against the recipient only for 30 minutes after its last new part, so that empty requests do not block attachments for a day.
 
 Nothing here is signed by the sender, for the same reason that message submission is not. An upload tied to an account and then downloaded by another would tell the server who is talking to whom. The server learns that an object was uploaded for a recipient, its padded size and the addresses involved.
 
-The object row holds `id`, recipient account (for the live quota), size, `write_hash`, creation and expiry. Objects live for `att_ttl_days`, unfinished ones for `att_unfinished_h`. Files are stored on disk outside the database, named by a hash of `id`.
+The object row holds `SHA-256(id)` and not the id, which is the right to download, recipient account (for the live quota), size, `write_hash`, creation and expiry. Objects live for `att_ttl_days`, unfinished ones for `att_unfinished_h`. Files are stored on disk outside the database, named by the same hash.
 
 **Own devices get their own object.** If the sender's computer downloaded the object that was uploaded for the recipient, the server would see one object fetched by both sides. The copy in `sync.sent` therefore points to a second upload, under the sender's own contact token, with a new key, after a delay. The app may postpone it until Wi-Fi.
 
@@ -756,7 +785,8 @@ The two queues are counted separately, so spam through the intro token cannot pu
 
 - `hello` is sent with the first message to an accepted contact, with the first reply after accepting, and whenever an envelope from an accepted contact arrives that the server marked `"tier": "intro"`. It is repeated only if the intro envelope's `server_ts` is later than our last `hello` to that device, and at most once per device in 24 hours, so that a server that marks everything `intro` cannot make two clients answer each other forever.
 - A sender whose contact token is rejected tries the intro token with proof of work once, in the same session.
-- The receiver keeps the token with the highest `ver`. `PUT /v2/account/contact-token` takes the hash and `ver`, and succeeds only if `ver` is exactly one higher than the stored one, or if both are equal to what is stored. The intro token has a `ver` under the same rule; both start at 1, and a replaced intro token stops working at once. `GET /v2/account/state` tells an active device the current `ver`. Own devices learn it through `sync.contact`.
+- The receiver keeps the token with the highest `ver` and remembers which device it came from. When that device leaves the signed list, the stored `ver` no longer counts, and the next `hello` from a listed device wins whatever its `ver`. Otherwise an infected computer could leave a useless token with the highest number behind. Own devices do the same with `sync.contact`.
+- `PUT /v2/account/contact-token` takes the hash and `ver`, and succeeds only if `ver` is higher than the stored one by at most 1000, or if both are equal to what is stored. The intro token has a `ver` under the same rule; both start at 1, and a replaced intro token stops working at once. `GET /v2/account/state` tells an active device the current `ver`. Own devices learn it through `sync.contact`.
 - **Blocking someone** and **removing a device** rotate the token. The old one stays valid for `token_overlap_days`, so that contacts are not cut off. A blocked person's messages are dropped after decryption from the first moment; what remains for them in that time is the ability to waste quota. If they do, "stop now" ends the overlap: `stop_previous` in `PUT /v2/account/contact-token`, which may also be sent with a repeat of the current version, makes every earlier contact token invalid at once.
 - The new `hello` goes out with the next real message to each contact, and to the rest one by one over `token_spread_h` in random order. Sending it to everyone at once would show the server the whole contact list. `ident` is sent the same way.
 
@@ -768,9 +798,9 @@ An intro submission carries `pow = { "ts", "nonce" }` such that
 SHA-256("quietly/2 intro-pow" || 0x00 || u64 ts || recipient_user_id || u16 recipient_device_id || SHA-256(sealed) || u64 nonce)
 ```
 
-has `intro_pow_bits` leading zero bits and `ts` is within 10 minutes. The server remembers accepted blob hashes for that time and answers a repeat with the same result. It costs an honest sender a fraction of a second per device and makes filling somebody's small allowance expensive. It does not make it impossible.
+has `intro_pow_bits` leading zero bits and `ts` is within 10 minutes. A client refuses a server that asks for more than the maximum in §17, since this work is done for every message. The server remembers accepted blob hashes for that time and answers a repeat with the same result. It costs an honest sender a fraction of a second per device and makes filling somebody's small allowance expensive. It does not make it impossible.
 
-`POST /v2/messages` keeps the v1 rule of one undistinguished error for every recipient-side failure, with one exception for holders of the contact token. Source addresses are metered per IPv4 address or IPv6 /64 as now. **Full queue.** A sender with a valid **contact** token gets `queue_full` if the contact queue is full. With the intro token the answer is the undistinguished `delivery_rejected`; everybody has that token, and could otherwise fill the small queue and watch for the moment when the phone empties it. If another device of the contact took the message, the sender does not retry for the full one. If none did, the message stays marked as not sent and is tried again with growing waits, at most once a day in the end, until `message_ttl_days` have passed. A type 0x01 message older than `unanswered_session_h` is not retried as it is; it goes out again in a new session (§5.2). With the intro token every attempt needs a new proof of work.
+`POST /v2/messages` keeps the v1 rule of one undistinguished error for every recipient-side failure, with one exception for holders of the contact token. Source addresses are metered per IPv4 address or IPv6 /64 as now. **Full queue.** A sender with a valid **contact** token gets `queue_full` if the contact queue is full. With the intro token the answer is the same `202` as for a stored message, an id and a time included; only the gap marker counts it. Everybody has that token, and any other answer would let a stranger fill the small queue and watch for the moment when the phone empties it. An honest sender repeats the message by §5.2 or §5.7. If another device of the contact took the message, the sender does not retry for the full one at once (§5.7). If none did, the message stays marked as not sent and is tried again with growing waits, at most once a day in the end, until `message_ttl_days` have passed. A type 0x01 message older than `unanswered_session_h` is not retried as it is; its content goes out again as §5.2 and §5.7 say. With the intro token every attempt needs a new proof of work.
 
 The device learns from `gap` in `GET /v2/messages` that messages were refused: an id, the number refused in the contact and the intro queue, and the time of the first and the last. It tells the user. The marker comes again until an ack names its id, and stays if more were refused since.
 
@@ -788,10 +818,17 @@ Wave two in the implementation, but everything above already depends on its form
 
 `N` is the new device and `P` is the primary device. The mailbox has four fields, each written once: offer, hello, reveal, grant.
 
-1. `N` creates its `DSK`, `IDK`, a one-time link key `LK` (X25519 + ML-KEM-768), a random `link_id` (16 bytes), `link_secret` (32 bytes) and `r_N` (32 bytes). `offer = suite || LK_pub || DSK_pub || IDK_pub || H(r_N) || name_len (1) || device name`. The name is 1 to 64 bytes of valid UTF-8 without control characters (category Cc) and without the marks that change text direction (U+061C, U+200E, U+200F, U+2028 to U+202E, U+2066 to U+2069); `P` refuses an offer that breaks this. It stores the offer.
-2. `N` shows a QR code with the server host, `link_id`, `link_secret` and `offer_hash = LH("quietly/2 link-offer", link_id || offer)`. `link_secret` never goes to the server.
-3. On `P` the user opens Settings → Linked devices → Link, enters the PIN, and scans. A computer that is the primary uses its camera or lets the user type the code in the same screen. `P` refuses a code for another server, fetches the offer and compares the hash. It shows the device name, quoted and shortened because the other side chose it, and says what linking means.
-4. `P` stores the **hello**, which says only who it is:
+1. `N` creates its `DSK`, `IDK`, a one-time link key `LK` (X25519 + ML-KEM-768), a random `link_id` (16 bytes), `link_secret` (32 bytes) and `r_N` (32 bytes). `offer = suite || LK_pub || DSK_pub || IDK_pub || H(r_N)`. It stores the offer.
+2. `N` shows a QR code:
+
+   ```
+   0x02 || link_id (16) || link_secret (32) || offer_hash (32) || 1+n host || 1+n device name
+   offer_hash = LH("quietly/2 link-offer", link_id || offer)
+   ```
+
+   as base64url text without padding. `link_secret` and the device name never go to the server. The name is 1 to 64 bytes of valid UTF-8 with at least one letter, digit, punctuation mark or symbol (categories L, N, P, S, but not the blank letters U+115F, U+1160, U+3164 and U+FFA0), without control characters (category Cc) and without U+061C, U+200E, U+200F, U+2028 to U+202E and U+2066 to U+2069, which break lines or change the direction of text. `P` refuses a code that breaks this.
+3. On `P` the user opens Settings → Linked devices → Link, enters the PIN, and scans. A computer that is the primary uses its camera or lets the user paste the text in the same screen. `P` refuses a code for another server, fetches the offer and compares the hash. It shows the device name, quoted and shortened because the other side chose it, and says what linking means.
+4. `P` stores the **hello**, which says only who it is. It makes one hello per code and repeats only identical bytes. If another hello is already there or the mailbox fails, `P` cancels, says that somebody else may have used the code, and needs a new one:
 
    ```
    (ss, ct)  = ML-KEM-768.Encaps(LK.mlkem);  E = fresh X25519 key pair
@@ -801,28 +838,28 @@ Wave two in the implementation, but everything above already depends on its form
    who       = user_id (16) || AIK_pub (1984) || 1+n username || 1+n host
    ```
 
-5. Only after it has the hello, `N` stores **reveal** = `r_N`. `P` checks it against the offer. Both screens show the same six digits: the first 32 bits, modulo 10^6, of `LH("quietly/2 link-confirm", offer_hash || H(hello) || r_N || link_secret)`. `N` also shows the username. The user confirms on **both** that they match.
+5. Only after it has the hello and has saved that fact, `N` stores **reveal** = `r_N`. It answers **one** hello. If the mailbox shows another one later, `N` cancels: the digits are safe only because `r_N` is unknown to whoever makes the hello. `P` checks it against the offer. Both screens show the same six digits: the first 32 bits, modulo 10^6, of `LH("quietly/2 link-confirm", offer_hash || H(hello) || r_N || link_secret)`. `N` also shows the username. The user confirms on **both** that they match.
 6. After the confirmation `P` publishes list `n + 1` with `next_device_id` and the new record (§3.3) and then stores the **grant**:
 
    ```
-   grant = nonce (24) || XChaCha20-Poly1305(k2, nonce, content, AAD = offer_hash || H(hello))
+   grant = nonce (24) || XChaCha20-Poly1305(k2, nonce, u32 length || content || zeros, AAD = offer_hash || H(hello))
    ```
 
-   `content` is a UTF-8 JSON object with what §12.2 lists. `H(hello)` is over the whole stored hello.
-7. `N` checks that the list is signed by the `AIK_pub` from the hello, that the chain of §3.1 holds, and that the list contains exactly its own record. It uploads its first manifest, signed with its own `DSK`. Until then the server answers a bundle request for it with `device_not_ready`.
-8. The server tells the account's devices. Each shows a notice that stays until dismissed.
+   `content` is a UTF-8 JSON object with what §12.2 lists, at most 262 100 bytes. The zeros fill the whole grant up to the next multiple of 32 KiB; otherwise its size would show the number of contacts. `H(hello)` is over the whole stored hello.
+7. `N` checks that the list is signed by the `AIK_pub` from the hello, that the chain of §3.1 holds, and that the list contains its own record with both keys unchanged and not as the primary. It uploads its first manifest, signed with its own `DSK`. Until then the server answers a bundle request for it with `device_not_ready`.
+8. The server tells the account's devices. Each shows a notice that stays until dismissed; only `P` knows the name, the others show the number. If the list was published but the grant could not be stored, `P` removes the device again.
 
 Nothing that an intruder could use leaves `P` before the digits are confirmed. Someone who photographed the QR code can put a hello of their own into the mailbox first; because `r_N` is revealed only afterwards they cannot aim for matching digits and have one chance in a million. Cancelling deletes the mailbox (`DELETE /v2/link`).
 
 ### 12.2 Grant
 
-`device_id`, both tokens with versions, contacts with their pinned `AIK_pub` hash, `aik_fp` and list versions, blocked accounts, and settings that are not device-specific. **Not** the private account key, **no** messages, sessions or attachment keys. History on `N` starts at linking, as decided.
+`device_id`, both tokens with versions, blocked accounts, settings that are not device-specific, and for each contact `user_id`, username, `aik_fp` (§3.4) and list version as pins. Everything else comes first and then as many contacts as fit, which is about 800; the rest follows through `sync.contact`. **Not** the private account key, **no** messages, sessions or attachment keys. History on `N` starts at linking, as decided.
 
-After a restore on a fresh installation (§3.5) another own device sends the same content through `sync.contact`; without one, the contact list starts empty.
+After a restore on a fresh installation (§3.5) another own device sends the same content through `sync.contact`; without one, the contact list starts empty, and the device sets a new contact token with the version 100 after the one in `GET /v2/account/state`.
 
 ### 12.3 Protection against a tricked scan
 
-Attackers have put Signal's device-linking QR codes behind fake group invites, in Ukraine among other places. Therefore: the link payload is not a URL, no link or system camera can open the linking screen, and a link code scanned anywhere else in the app is refused. The PIN is asked every time. The mailbox lives for `link_ttl_min`, is written once per side, and holds at most `link_max_bytes`. If a user is tricked all the same, the intruder gets messages until the device is removed, but not the account key.
+Attackers have put Signal's device-linking QR codes behind fake group invites, in Ukraine among other places. Therefore: the link payload is not a URL, no link or system camera can open the linking screen, and a link code scanned anywhere else in the app is refused. The PIN is asked every time. The mailbox lives for `link_ttl_min`, and each of its fields is written once. Offer, hello and reveal hold at most 16 KiB each and the grant `link_max_bytes`. Mailboxes live in memory only, and clients look every 2 seconds. If a user is tricked all the same, the intruder gets messages until the device is removed, but not the account key.
 
 ### 12.4 Own messages on own devices
 
@@ -832,7 +869,7 @@ Devices of one account have ordinary pairwise sessions with each other. For ever
 { "t": "sync.sent", "id": "…", "ts": …, "dl": "…", "peer": "user_id", "c": { the original content without id, ts, dl and pl } }
 ```
 
-`sync.sent` copies `text`, `media`, `react`, `edit` and `del`, and nothing else; it cannot contain another `sync.*`. Also `sync.read` (read up to), `sync.contact` (accepted, blocked, pins, contact token with version, write keys of attachments) and `sync.del` (deleted for me). `sync.*` is accepted only from a device in the user's own current list.
+`sync.sent` copies `text`, `media`, `react`, `edit` and `del`, and nothing else; it cannot contain another `sync.*`. Also `sync.read` (read up to), `sync.contact` (accepted, blocked, pins, contact token with version, write keys of attachments), `sync.rcpt` (ids that were delivered, in batches) and `sync.del` (deleted for me). `sync.*` is accepted only from a device in the user's own current list.
 
 Own copies go out after a random delay of `self_copy_delay_s`, each in its own request. Otherwise an anonymous submission for the recipient followed at once by one for the sender's own device would name the sender. This blurs the link and does not remove it (§18).
 
@@ -884,7 +921,7 @@ UPDATE invites SET uses_left = uses_left - 1
  WHERE code_hash = $1 AND uses_left > 0 AND expires_at > now() RETURNING id
 ```
 
-The code travels in the request body only. The server MUST NOT log request bodies, and the error and log line contain neither the code nor its hash.
+The code travels in the request body only, as its 16 bytes and not as the text with check characters. In mode `open` it is ignored and not used up. The server MUST NOT log request bodies, and the error and log line contain neither the code nor its hash.
 
 If the outcome of a registration is unknown, the client asks for `GET /v2/identity/{its own user_id}` before anything else. If its own device record is there, registration succeeded. A retry without that check would fail with a misleading error, since the proof, the invite and the username are already used.
 
@@ -910,7 +947,7 @@ canonical = "0201" || "\n" || HOST || "\n" || METHOD || "\n" || PATH || "\n" || 
 
 No two requests may share one canonical string. Therefore both sides refuse a HOST with upper-case letters, a METHOD that is not upper case, a PATH with anything but printable ASCII without spaces, and a NONCE that is not the canonical base64url form of 16 bytes (22 characters). PATH includes the query string, as in v1.
 
-The server checks timestamp, device and Ed25519 before ML-DSA, and records the nonce only after both verify. HOST is the lower-case host, with the port if it is not 443, of the address the **client was set up with**, never of something a server reported. The server has a list of names it accepts. This keeps one server from replaying a request to another. The host name in the account's first list must be the HOST of the registration request and stays for the life of the account. A server that is reached under two names therefore has accounts of two hosts, and a client refuses an identity whose list names another host than the one it asked. The header fits nginx's default 8 KB header line and the server's 32 KB header limit.
+The server checks timestamp, device and Ed25519 before ML-DSA, and records the nonce only after both verify. Nonces are kept in memory, so after a restart a request can be repeated while its timestamp is still valid. HOST is the lower-case host, with the port if it is not 443, of the address the **client was set up with**, never of something a server reported. The server has a list of names it accepts. This keeps one server from replaying a request to another. The host name in the account's first list must be the HOST of the registration request and stays for the life of the account. A server that is reached under two names therefore has accounts of two hosts, and a client refuses an identity whose list names another host than the one it asked. The header fits nginx's default 8 KB header line and the server's 32 KB header limit.
 
 ### 14.2 Endpoints
 
@@ -924,7 +961,7 @@ The server checks timestamp, device and Ed25519 before ML-DSA, and records the n
 | `PUT /v2/devices/self/prekeys` | device; manifest, signature and keys |
 | `PUT /v2/account/intro-token`, `PUT /v2/account/contact-token` | device; the second takes only the hash and version |
 | `POST /v2/account/restore`, `POST /v2/account/reset` | the device's own `DSK` plus `AIK` signature (§3.5, §3.6) |
-| `GET /v2/account/state` | device; token versions, device list version, start counter |
+| `GET /v2/account/state` | device; versions and hashes of tokens and list, `manifest_id`, key hash, whether push is active, start counter |
 | `DELETE /v2/account` | device plus the signed statement of §3.7; username hold as in v1 §12.17 |
 | `POST /v2/messages` | delivery token, proof of work with the intro token; fields `recipient`, `sealed`, `quiet`, `pow?` |
 | `GET /v2/messages`, `POST /v2/messages/ack` | device; envelopes add `tier`; ack takes up to 100 ids |
@@ -934,7 +971,7 @@ The server checks timestamp, device and Ed25519 before ML-DSA, and records the n
 | `GET /v2/ws` | device |
 | `GET /v2/wake` | wake token (§14.3) |
 
-New error codes: `registration_closed` (403), `invite_invalid` (403), `list_conflict` (409), `device_not_ready` (409), `suite_unsupported` (400), `storage_full` (507), `queue_full` (429, §11.2), `conflict` (409: a token version or manifest id that does not follow the stored one, or an account key already in use), `not_found` (404: no such path). `delivery_token_invalid`, `prekeys_low`, `POST /v1/devices`, the receipt endpoint and the WebSocket frame `spk_rotate` have no v2 counterpart; clients rotate by their own clock (§4.2). The JSON bodies are written down in `api/v2/HTTP.md`, which comes with the server code. Where the two differ, this document is right. The rest of v1 §14 stays.
+New error codes: `registration_closed` (403), `invite_invalid` (403), `list_conflict` (409), `device_not_ready` (409), `suite_unsupported` (400), `storage_full` (507), `queue_full` (429, §11.2), `conflict` (409: a token version or manifest id that does not follow the stored one, an account key already in use, an attachment part after completion or a completion with parts missing, a link field that was written already or comes too early, a wrong push activation value), `not_found` (404: no such path, object or link field). `delivery_token_invalid`, `prekeys_low`, `POST /v1/devices`, the receipt endpoint and the WebSocket frame `spk_rotate` have no v2 counterpart; clients rotate by their own clock (§4.2). The JSON bodies are written down in `api/v2/HTTP.md`, which comes with the server code. Where the two differ, this document is right. The rest of v1 §14 stays.
 
 Every write that carries a version or a hash can be repeated with identical bytes and then returns success, because a response can be lost.
 
@@ -942,19 +979,27 @@ Every write that carries a version or a hash can be repeated with identical byte
 
 This does not catch a copy that is less than an hour old and was taken within one connection. Such a copy repeats message keys and nonces. The sealed layer (§7) has fresh keys for every envelope, so neither the server nor the network sees the repetition; the recipient could, and knows both messages anyway. It becomes a real leak only together with the recipient's `IDK`. A random salt in every message header would close this as well and is a candidate for the next suite.
 
+**When the server went back.** An operator may have to restore a backup that is some days old. Then removed devices and replaced account keys would be valid again, and an account that was reset in those days could be lost.
+
+- **Journal.** The server appends every accepted change of an account to a file that is not part of the database: registration, list, restore, reset and deletion with all their signed parts, and token versions with their hashes. Each entry is on disk before the answer goes out. After a database restore the server applies the journal **before** it accepts requests, and checks every signature again. `docs/OPERATING.md` says how to keep it on another disk.
+- **Noticing.** If the journal is lost too, the devices repair what they can. `GET /v2/account/state` names versions and hashes of list, account key, tokens and the `manifest_id`. A device that is refused as unknown or revoked fetches `GET /v2/identity/{its own user_id}`. If the list there is older than its own, or the key is an earlier one of its own chain, the server went back; the device then erases nothing and asks nothing.
+- **Repairing.** The primary keeps every reset of the account and its current list with all that is needed to send them again. It repeats the resets from the server's key onward, then sends its current list: with `PUT /v2/device-list`, or with `POST /v2/account/restore` if the server's list names another primary. Other devices wait and try again. Then each device uploads a **new** manifest if the server's `manifest_id` is lower than its own, once per incident, and repeats an upload with an unknown outcome unchanged.
+- **Tokens.** The device that changed a token last sends it again, with `stop_previous` if it was set. If the server has the same version with another hash, the device makes the next version.
+- **What stays lost** without the journal: an account that was registered after the backup, and one that was reset after it and has no working primary any more.
+
 Delivery is at-least-once as in v1. A client acknowledges an envelope only after the decrypted message and the new session state are committed in one database transaction.
 
 ### 14.3 Waking a locked phone
 
 A locked app holds no keys, so it cannot sign a request. It does hold a **wake token**: 32 random bytes whose hash the device registered while unlocked. `GET /v2/wake` with that token in the header `X-Quietly-Wake-Token` opens a WebSocket that carries one frame, `{"type":"wake"}`, and nothing else. It cannot fetch, acknowledge or count messages. There is one socket per token, and a new one replaces the old. The token dies with the device or when a new one is registered.
 
-The server sends a wake when an envelope that is not `quiet` arrives, and then none until the queue has been drained through a signed connection, apart from reminders after 15 minutes, 1 hour and 6 hours. For the intro queue it sends at most one wake per hour and no reminders. A burst of messages therefore looks like one event to a push provider.
+The server sends a wake when an envelope that is not `quiet` arrives, and then none until every message in it that is not quiet has been acknowledged, apart from reminders after 15 minutes, 1 hour and 6 hours. A new round starts 30 seconds after an acknowledgement that leaves such messages in the contact queue, and, at most once an hour, when such a message arrives after the last reminder or a new wake connection finds some waiting. Otherwise a phone that was stopped halfway could stay silent for good. For the intro queue it sends at most one wake per hour and no reminders; what arrives within that hour causes one wake at its end. A burst of messages therefore looks like one event to a push provider.
 
-The **server** sends the pings on this socket, so that the phone can sleep between them.
+The **server** sends the pings on this socket, so that the phone can sleep between them. It also pings right after a wake and repeats the wake on the next connection if no answer came; a wake may therefore come twice. A device with an open `/v2/ws` is woken only if it does not acknowledge within 30 seconds.
 
 ### 14.4 UnifiedPush
 
-If the user has a UnifiedPush distributor, the same wake goes there and no socket is held. Current UnifiedPush requires Web Push: the device registers endpoint, `p256dh` and `auth`, and the server sends RFC 8291 `aes128gcm` messages with VAPID (RFC 8292), `Urgency: high`, a fixed `Topic`. That encryption is classical, which is acceptable because the content is either the constant above or a one-time random value: the endpoint is activated only after the app returns such a value that the server sent through it. If the distributor changes the endpoint while the app is locked, the app falls back to its own wake socket and registers the new one at the next unlock. The address rules of v1 §12.12 stay. FCM is not used.
+If the user has a UnifiedPush distributor, the same wake goes there and no socket is held. Current UnifiedPush requires Web Push: the device registers endpoint, `p256dh` and `auth`, and the server sends RFC 8291 `aes128gcm` messages with VAPID (RFC 8292), `Urgency: high`, a fixed `Topic`. That encryption is classical, which is acceptable because the content is either the constant above or a one-time random value: the endpoint is activated only after the app returns such a value that the server sent through it, as `activation` in a repeat of `PUT /v2/devices/self/push`. `GET /v2/account/state` says whether push is active, so that the app notices when the provider has dropped the endpoint. If the distributor changes the endpoint while the app is locked, the app falls back to its own wake socket and registers the new one at the next unlock. The address rules of v1 §12.12 stay. FCM is not used.
 
 ---
 
@@ -971,7 +1016,7 @@ If the user has a UnifiedPush distributor, the same wake goes there and no socke
 
 ## 16. Federation
 
-Federation stays inbound-verification-only, with the same gaps as in `docs/FEDERATION.md`. For v2:
+The v1 gateway wrote into v1 queues and goes away with them, so federation is off until it is built on v2. It then stays inbound-verification-only, with the same gaps as in `docs/FEDERATION.md`. For v2:
 
 - Server keys, the trust service key, server certificates and server-to-server requests use the composite signature with `ctx = "quietly/2 s2s"` and distinct leading type bytes for certificate and request.
 - The signed request covers what it covers now and adds the recipient's server name and the token tier.
@@ -993,15 +1038,16 @@ Federation stays inbound-verification-only, with the same gaps as in `docs/FEDER
 | `unanswered_session_h` | 24, from the bundle fetch |
 | `otpk_keep_h` | 48 |
 | `max_skip_per_chain`, `max_skipped_chains`, `max_advance` | 1000, 5, 20 000 |
-| `max_sessions_per_device` | 5 confirmed and 5 not confirmed, §5.5 |
-| `held_max`, `acks_per_day` | 200, 20; §5.5 |
+| `max_sessions_per_device` | 5 of each of three kinds, §5.5 |
+| `held_max`, `acks_per_day` | 200 per session, 20 per peer device; §5.5 |
 | `max_resets` | 256 |
 | blob sizes | 4096, 8192, 16384, 65536 bytes |
 | `incoming_lookups_per_hour`, `requests_max` | 20, 100 |
 | `recovery_delay_h`, `recovery_per_day` | 1–12, 10 |
-| `message_ttl_days`, `pending_refs_max` | 30, 100 |
+| `message_ttl_days`, `id_memory_days`, `repeat_max` | 30, 61, 20 |
+| `pending_refs_max` | 100 for `edit` and `react` together, 1000 for `del`, per contact |
 | `edit_window_h` | 24 |
-| `receipt_delay_max_s`, `receipt_spread_s` | 3, 120 |
+| `receipt_delay_max_s`, `receipt_spread_s`, `quiet_receipt_h` | 3, 120, 24 |
 | `self_copy_delay_s` | 2–20 |
 | `att_max_bytes` | 100 MiB encrypted |
 | `att_part_bytes` | 524288 |
@@ -1009,8 +1055,9 @@ Federation stays inbound-verification-only, with the same gaps as in `docs/FEDER
 | `att_auto_max` | 10 MiB |
 | attachment bytes per recipient account: per day, stored at once | 2 GiB, 5 GiB |
 | attachment bytes per source address per day | 2 GiB |
+| unfinished uploads: per recipient account, per source address | 40, 10 |
 | attachment storage for the server | operator setting, `storage_full` above it |
-| `intro_per_hour`, `intro_queue_max`, `intro_pow_bits` | 120 envelopes per account, 200 per device, 18 |
+| `intro_per_hour`, `intro_queue_max`, `intro_pow_bits` | 120 envelopes per account, 200 per device, 18 (max 22) |
 | `contact_per_minute`, `contact_queue_max` | 300 envelopes per account, 5000 per device |
 | `token_overlap_days`, `token_spread_h` | 7, 24 |
 | `link_ttl_min`, `link_max_bytes` | 5, 256 KiB |
@@ -1039,6 +1086,9 @@ The register in v1 §17 still applies, apart from what this document changes. Ne
 | After a reset, a server that cooperates with the thief can still present the old key to people who never had contact with the user. | The safety number shows it. |
 | Forged envelopes that name a contact can lead to a recovery hours later, and can use up `recovery_per_day`. | Delay and the limit hide the cause, not completely. Starts that the user's own message triggers are not limited by it. |
 | Someone who can forge first messages sees from an `ack` that the named account is an accepted contact. | Needs a quantum computer or stolen keys. Delayed and limited per day. |
+| A contact with a modified client gets up to `acks_per_day` invisible answers a day and learns when the phone was unlocked. | Accepted; visible texts show more. |
+| The signed statement about a deleted account (§3.7) goes to anybody who asks with its `user_id`, since the server has no key left to check a signature. It shows that the account existed, when it was deleted, and its keys. | Counted as a lookup. |
+| A server that was set back to a backup brings back acknowledged messages and, **if its journal is lost as well**, removed devices, replaced account keys and deleted accounts. | Clients drop the messages by id. Devices repair the rest as far as they can (§14.2). |
 | A copy of the client's store that is less than an hour old can repeat message keys (§14.2). | The sealed layer hides it from server and network. |
 | A server can withhold lists, manifests and messages, and can give someone **not yet contacted** a wrong account for a username. | `dl` and `pl` show withheld or split lists; the safety number shows the rest. |
 | A contact can use a quarter of a recipient's rates per source address, and with time or many addresses fill the queue. The recipient cannot tell who did it, since the sender is hidden. | Accepted. Rotating the contact token with "stop now" ends it. |
