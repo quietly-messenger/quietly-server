@@ -10,6 +10,7 @@ import (
 	"github.com/quietly-messenger/quietly-crypto/pow"
 
 	"github.com/quietly-messenger/quietly-server/internal/db"
+	"github.com/quietly-messenger/quietly-server/internal/journal"
 	"github.com/quietly-messenger/quietly-server/internal/reqauth"
 	"github.com/quietly-messenger/quietly-server/internal/wire"
 )
@@ -64,7 +65,12 @@ func (s *Service) Create(ctx context.Context, q *reqauth.Request, in *wire.Creat
 		hash := sha256.Sum256(in.Invite)
 		invite = hash[:]
 	}
-	switch err := s.store.CreateAccount(ctx, acc, dev, invite); {
+	entry := s.entry(&journal.Entry{
+		Type: journal.Register, UserID: acc.UserID, AIK: in.AIK,
+		List: in.List, ListSig: in.SignedList.Sig, Records: []wire.Bytes{in.Record},
+		IntroToken: in.IntroToken, IntroVer: acc.IntroTokenVer, ContactHash: in.ContactToken.Hash, ContactVer: acc.ContactTokenVer,
+	}, nil)
+	switch err := s.store.CreateAccount(ctx, acc, dev, invite, entry); {
 	case errors.Is(err, db.ErrInviteInvalid):
 		return nil, wire.Errorf(wire.CodeInviteInvalid, "the invite is not valid")
 	case errors.Is(err, db.ErrUsernameTaken):
@@ -72,6 +78,9 @@ func (s *Service) Create(ctx context.Context, q *reqauth.Request, in *wire.Creat
 	case errors.Is(err, db.ErrIDReserved):
 		return nil, wire.Errorf(wire.CodeConflict, "an account with this key exists or existed")
 	case err != nil:
+		return nil, err
+	}
+	if err := s.settled(ctx); err != nil {
 		return nil, err
 	}
 	return &wire.AccountCreated{V: wire.Version, UserID: acc.UserID, DeviceID: dev.ID, Username: acc.Username}, nil

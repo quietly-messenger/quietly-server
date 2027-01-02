@@ -234,7 +234,8 @@ func TestWakeAfterPartOfTheQueue(t *testing.T) {
 	all := bob.Fetch()
 	testkit.To(bob, 4096).Send(t, s.URL).Want(t, 202, "")
 	bob.AckAll(all)
-	sock.Quiet(shortly) // the phone has just been here
+	sock.Next("wake") // a new round, because the reminders were over (§14.3)
+	sock.Quiet(shortly)
 	if n := s.Count(t, `SELECT count(*) FROM account_devices WHERE wake_next > now() AND wake_next <= now() + interval '30 seconds'`); n != 1 {
 		t.Fatal("no wake is planned")
 	}

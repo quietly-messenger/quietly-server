@@ -296,13 +296,13 @@ func TestDeviceList(t *testing.T) {
 	pc.Call(http.MethodPut, "/v2/devices/self/prekeys", &wire.PutPrekeys{V: wire.Version, SignedManifest: pc.Manifest(2)}).Want(t, 204, "")
 	testkit.Get(t, bundle).Want(t, 200, "")
 
-	// Only the primary publishes, and the version grows by exactly one.
+	// Only the primary publishes, and the version grows.
 	stale := a.Next(t, nil, p.Entry(true))
 	a.Accept(t, linked)
 	next := a.Next(t, nil, p.Entry(true))
 	put(pc, next).Want(t, 403, wire.CodeForbidden)
 	put(p, stale).Want(t, 409, wire.CodeListConflict)
-	put(p, a.Next(t, func(l *account.List) { l.Version++ }, p.Entry(true))).Want(t, 409, wire.CodeListConflict)
+	put(p, a.Next(t, func(l *account.List) { l.Version += 1000 }, p.Entry(true))).Want(t, 409, wire.CodeListConflict)
 	// The primary cannot hand its role over this way.
 	put(p, a.Next(t, nil, p.Entry(false), pc.Entry(true))).Want(t, 400, wire.CodeInvalidPayload)
 	// Nobody else's key will do.
@@ -323,6 +323,8 @@ func TestDeviceList(t *testing.T) {
 	again := testkit.NewDevice(t, s.URL, a, 2)
 	put(p, a.Next(t, nil, p.Entry(true), again.Entry(false)), again.Rec).Want(t, 400, wire.CodeInvalidPayload)
 	put(p, a.Next(t, func(l *account.List) { l.NextDeviceID = 2 }, p.Entry(true))).Want(t, 400, wire.CodeInvalidPayload)
+	// After a restored backup the phone is further on than the server (§14.2).
+	put(p, a.Next(t, func(l *account.List) { l.Version += 999 }, p.Entry(true))).Want(t, 204, "")
 }
 
 func TestDeviceLimit(t *testing.T) {
@@ -465,7 +467,6 @@ func TestTokenVersions(t *testing.T) {
 		return d.Call(http.MethodPut, "/v2/account/contact-token", &wire.PutContactToken{V: wire.Version, Hash: hash, Ver: ver, StopPrevious: stop})
 	}
 	t2 := testkit.Random(32)
-	intro(t2, 3).Want(t, 409, wire.CodeConflict)
 	intro(t2[:16], 2).Want(t, 400, wire.CodeInvalidPayload)
 	intro(t2, 2).Want(t, 204, "")
 	intro(t2, 2).Want(t, 204, "")
@@ -487,10 +488,29 @@ func TestTokenVersions(t *testing.T) {
 		t.Fatal("stop_previous left old tokens valid")
 	}
 
+	// After a restored backup a device skips versions (§14.2), but not so many
+	// that a mistake could use them up.
+	h4 := testkit.Random(32)
+	intro(t2, 1003).Want(t, 409, wire.CodeConflict)
+	intro(t2, 1002).Want(t, 204, "")
+	intro(t2, 1001).Want(t, 409, wire.CodeConflict)
+	contact(h4, 1004, false).Want(t, 409, wire.CodeConflict)
+	contact(h4, 1003, false).Want(t, 204, "")
+	contact(h4, 1002, false).Want(t, 409, wire.CodeConflict)
+
 	var st wire.AccountState
 	d.Call(http.MethodGet, "/v2/account/state", nil).Want(t, 200, "").JSON(t, &st)
-	if st.IntroTokenVer != 2 || st.ContactTokenVer != 3 || st.ListVersion != 1 || st.Username != "alice" {
+	if st.IntroTokenVer != 1002 || st.ContactTokenVer != 1003 || st.ListVersion != 1 || st.Username != "alice" || st.ManifestID != 1 {
 		t.Fatalf("state: %+v", st)
+	}
+	fp, err := account.AccountFingerprint(d.Acc.ID, d.Acc.AIK.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := account.ListHash(d.Acc.RawList)
+	if !bytes.Equal(st.AccountFP, fp[:]) || !bytes.Equal(st.ListHash, list[:]) ||
+		!bytes.Equal(st.IntroTokenHash, testkit.Hash(t2)) || !bytes.Equal(st.ContactTokenHash, h4) {
+		t.Fatalf("hashes: %+v", st)
 	}
 }
 

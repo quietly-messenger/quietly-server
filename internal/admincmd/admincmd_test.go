@@ -33,10 +33,25 @@ func TestRegistrationCommand(t *testing.T) {
 			t.Fatalf("after %s it shows %s", mode, out)
 		}
 	}
-	for _, args := range [][]string{{}, {"registration"}, {"registration", "everyone"}, {"invite"}, {"invite", "revoke"}, {"invite", "list", "x"}, {"invite", "create", "x"}, {"invite", "create", "--code", "x"}, {"x", "y"}} {
+	for _, args := range [][]string{{}, {"registration"}, {"registration", "everyone"}, {"invite"}, {"invite", "revoke"}, {"invite", "list", "x"}, {"invite", "create", "x"}, {"invite", "create", "--code", "x"}, {"journal"}, {"journal", "forget", "x"}, {"x", "y"}} {
 		if _, err := run(args...); !errors.Is(err, admincmd.ErrUsage) {
 			t.Errorf("%v: %v", args, err)
 		}
+	}
+}
+
+func TestJournalForget(t *testing.T) {
+	t.Parallel()
+	store := db.New(testkit.Pool(t))
+	if err := store.SetJournalPosition(t.Context(), []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := (&admincmd.Command{Store: store, Stdout: &out, Stderr: &out}).Run(t.Context(), []string{"journal", "forget"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.JournalPosition(t.Context()); !errors.Is(err, db.ErrNotFound) {
+		t.Errorf("the position is still there: %v", err)
 	}
 }
 

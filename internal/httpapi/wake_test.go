@@ -134,6 +134,59 @@ func TestPendingWake(t *testing.T) {
 	sock.Quiet(shortly)
 }
 
+// confirmed waits until the server knows that the last wake arrived.
+func confirmed(t *testing.T, s *testkit.Server) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for s.Count(t, `SELECT count(*) FROM account_devices WHERE wake_pending`) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the wake was not confirmed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// After the last reminder, a phone that comes back hears once more about what
+// waits, but not every time.
+func TestNewRoundOfWakes(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	bob := testkit.Register(t, s.URL, "bob")
+	sock, token := wakeSocket(t, bob)
+	again := func() {
+		t.Helper()
+		_ = sock.Conn.Close()
+		sock, _ = testkit.DialWake(t, s.URL, token)
+	}
+	testkit.To(bob, 4096).Send(t, s.URL).Want(t, 202, "")
+	sock.Next("wake")
+	confirmed(t, s)
+	again()
+	sock.Quiet(shortly) // a reminder is planned
+	for range 3 {
+		s.Exec(t, `UPDATE account_devices SET wake_next = now()`)
+		sock.Next("wake")
+	}
+	confirmed(t, s)
+	again()
+	sock.Next("wake")
+	confirmed(t, s)
+	again()
+	sock.Quiet(shortly)
+	if n := s.Count(t, `SELECT count(*) FROM account_devices WHERE wake_count = 1 AND wake_next > now() + interval '14 minutes'`); n != 1 {
+		t.Error("no reminder is planned")
+	}
+
+	// Nothing that is worth a wake waits.
+	bob.AckAll(bob.Fetch())
+	quietly(testkit.To(bob, 4096)).Send(t, s.URL).Want(t, 202, "")
+	testkit.Intro(t, bob, 4096).Send(t, s.URL).Want(t, 202, "")
+	sock.Next("wake") // for the stranger
+	s.Exec(t, `UPDATE account_devices SET wake_next = NULL, intro_wake_next = NULL, wake_pending = false`)
+	again()
+	sock.Quiet(shortly)
+}
+
 func TestWakeForStrangers(t *testing.T) {
 	t.Parallel()
 	s := testkit.Start(t, nil)

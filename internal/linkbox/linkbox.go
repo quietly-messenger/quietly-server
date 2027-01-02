@@ -21,11 +21,11 @@ const (
 	IDSize = 16
 	// TTL is link_ttl_min, counted from the offer.
 	TTL = 5 * time.Minute
-	// MaxBytes is link_max_bytes: everything in one mailbox.
+	// MaxBytes is link_max_bytes: the size of a grant.
 	MaxBytes = 256 << 10
 
-	// maxOpening bounds the three fields before the grant. They hold keys and a
-	// name, and they come before anybody confirmed anything.
+	// maxOpening bounds each of the three fields before the grant. They hold
+	// keys, and they come before anybody confirmed anything.
 	maxOpening = 16 << 10
 	// maxTotal bounds all mailboxes together.
 	maxTotal = 64 << 20
@@ -105,8 +105,6 @@ func (s *Store) Put(id []byte, field string, data []byte, admit func() bool) err
 		return wire.Errorf(wire.CodeConflict, "%s was written already", field)
 	case b != nil && n > len(b.data):
 		return wire.Errorf(wire.CodeConflict, "%s comes first", fields[len(b.data)])
-	case b != nil && b.size+len(data) > MaxBytes:
-		return wire.Errorf(wire.CodePayloadTooLarge, "the mailbox is full")
 	}
 	if s.total+len(data) > maxTotal || b == nil && len(s.boxes) >= maxBoxes {
 		return wire.RateLimited(TTL, "too many devices are being linked")

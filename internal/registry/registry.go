@@ -81,11 +81,12 @@ type Events interface {
 
 // Service implements the account endpoints.
 type Service struct {
-	store  *db.Store
-	auth   *reqauth.Auth
-	cfg    Config
-	events Events
-	now    func() time.Time
+	store   *db.Store
+	auth    *reqauth.Auth
+	cfg     Config
+	events  Events
+	journal Journal
+	now     func() time.Time
 }
 
 // New returns a Service. events may be nil.
@@ -107,7 +108,7 @@ func (s *Service) changed(userID string, version uint32, removed []uint16) {
 func verifyError(err error, what string) error {
 	switch {
 	case errors.Is(err, account.ErrListOlder), errors.Is(err, account.ErrListJump):
-		return wire.Errorf(wire.CodeListConflict, "the version must be one higher than the stored one")
+		return wire.Errorf(wire.CodeListConflict, "the version must follow the stored one")
 	case errors.Is(err, account.ErrSuite):
 		return wire.Errorf(wire.CodeSuiteUnsupported, "%s: suite not supported", what)
 	case errors.Is(err, account.ErrSignature):
@@ -195,5 +196,5 @@ func (s *Service) apply(ctx context.Context, cur *stored, next *account.List, c 
 		return err
 	}
 	s.changed(cur.UserID, c.List.Version, c.Remove)
-	return nil
+	return s.settled(ctx)
 }

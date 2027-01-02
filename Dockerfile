@@ -15,8 +15,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/quietly-${COMPONEN
 
 FROM alpine:3.24
 RUN adduser -D -u 10001 quietly \
- && install -d -o quietly -g quietly -m 0700 /var/lib/quietly/attachments
-# A new named volume takes over this directory with its owner.
+ && install -d -o quietly -g quietly -m 0700 /var/lib/quietly/attachments /var/lib/quietly/journal
+# A new named volume takes over these directories with their owner.
 # The binary has its own name, so that the operator's commands read as
 # documented: docker compose exec server quietly-server admin ...
 COPY --from=build /out/ /usr/local/bin/

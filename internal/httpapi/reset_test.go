@@ -70,7 +70,7 @@ func TestReset(t *testing.T) {
 	fresh, in := prepareReset(t, old, s.URL, key)
 	var done wire.ResetDone
 	sendReset(fresh, in).Want(t, 200, "").JSON(t, &done)
-	if done.IntroTokenVer != 2 || done.ContactTokenVer != 3 {
+	if done.IntroTokenVer != 101 || done.ContactTokenVer != 102 { // 100 after the stored ones (§3.6)
 		t.Errorf("token versions %+v", done)
 	}
 	sendReset(fresh, in).Want(t, 200, "") // the answer may have been lost
@@ -111,7 +111,7 @@ func TestReset(t *testing.T) {
 	if got := fresh.Fetch(); len(got.Messages) != 2 {
 		t.Errorf("%d messages", len(got.Messages))
 	}
-	fresh.Call(http.MethodPut, "/v2/account/contact-token", &wire.PutContactToken{V: wire.Version, Hash: testkit.Random(32), Ver: 4}).Want(t, 204, "")
+	fresh.Call(http.MethodPut, "/v2/account/contact-token", &wire.PutContactToken{V: wire.Version, Hash: testkit.Random(32), Ver: 103}).Want(t, 204, "")
 }
 
 func TestResetRefusals(t *testing.T) {

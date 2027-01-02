@@ -3,6 +3,7 @@ package registry
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/quietly-messenger/quietly-crypto/account"
 
 	"github.com/quietly-messenger/quietly-server/internal/db"
+	"github.com/quietly-messenger/quietly-server/internal/journal"
 	"github.com/quietly-messenger/quietly-server/internal/reqauth"
 	"github.com/quietly-messenger/quietly-server/internal/wire"
 )
@@ -101,7 +103,7 @@ func (s *Service) PutDeviceList(ctx context.Context, c *reqauth.Caller, in *wire
 		return err
 	}
 	if bytes.Equal(in.List, cur.List.Raw) {
-		return nil // a repeat after a lost response
+		return s.settled(ctx) // a repeat after a lost response
 	}
 	next, added, err := account.VerifyNextList(cur.AIK, cur.list, in.List, in.Sig, rawRecords(in.Records))
 	if err != nil {
@@ -113,11 +115,12 @@ func (s *Service) PutDeviceList(ctx context.Context, c *reqauth.Caller, in *wire
 	if err := s.checkDevices(cur.list, next); err != nil {
 		return err
 	}
-	change := &db.ListChange{List: listRow(in.SignedList, next)}
-	for i, d := range added {
-		change.Add = append(change.Add, db.NewDevice{Device: db.Device{ID: d.DeviceID, Record: in.Records[i]}})
-	}
-	return s.apply(ctx, cur, next, change)
+	return s.apply(ctx, cur, next, &db.ListChange{
+		List: listRow(in.SignedList, next), Add: newDevices(added, in.Records),
+		Entry: s.entry(&journal.Entry{
+			Type: journal.List, UserID: cur.UserID, List: in.List, ListSig: in.Sig, Records: in.Records,
+		}, nil),
+	})
 }
 
 func rawRecords(in []wire.Bytes) [][]byte {
@@ -156,27 +159,33 @@ func (s *Service) Restore(ctx context.Context, q *reqauth.Request, in *wire.Rest
 		return err
 	}
 	if bytes.Equal(in.List, cur.List.Raw) && cur.List.Primary == q.DeviceID && cur.hasRecord(q.DeviceID, raw) {
-		return nil // a repeat after a lost response
+		return s.settled(ctx) // a repeat after a lost response
 	}
 
-	var records [][]byte
+	// Its own record first, if it is new, and then those of other devices that
+	// the server does not know. There are some only if the server was set back to
+	// an older state (§14.2).
+	records := in.Records
 	if fresh {
-		records = [][]byte{raw}
+		records = append([]wire.Bytes{raw}, records...)
 	}
-	next, _, err := account.VerifyRestore(cur.AIK, cur.list, in.List, in.SignedList.Sig, records, q.DeviceID)
+	next, added, err := account.VerifyRestore(cur.AIK, cur.list, in.List, in.SignedList.Sig, rawRecords(records), q.DeviceID)
 	if err != nil {
 		return verifyError(err, "restore")
 	}
 	if err := s.checkDevices(cur.list, next); err != nil {
 		return err
 	}
-	change := &db.ListChange{List: listRow(in.SignedList, next)}
+	change := &db.ListChange{
+		List: listRow(in.SignedList, next), Add: newDevices(added, records),
+		Entry: s.entry(&journal.Entry{
+			Type: journal.List, UserID: cur.UserID, List: in.List, ListSig: in.SignedList.Sig, Records: records,
+		}, nil),
+	}
 	if fresh {
-		m, err := s.checkManifest(dev, in.SignedManifest)
-		if err != nil {
+		if change.Add[0].Manifest, err = s.checkManifest(dev, in.SignedManifest); err != nil {
 			return err
 		}
-		change.Add = []db.NewDevice{{Device: db.Device{ID: dev.DeviceID, Record: raw}, Manifest: m}}
 	}
 	return s.apply(ctx, cur, next, change)
 }
@@ -212,6 +221,9 @@ func (s *Service) tryReset(ctx context.Context, q *reqauth.Request, in *wire.Res
 	}
 	if bytes.Equal(st.NewKey, cur.AIK) && bytes.Equal(in.List, cur.List.Raw) && cur.hasRecord(q.DeviceID, in.Record) {
 		// A repeat after a lost response.
+		if err := s.settled(ctx); err != nil {
+			return nil, err
+		}
 		return &wire.ResetDone{V: wire.Version, IntroTokenVer: cur.IntroTokenVer, ContactTokenVer: cur.ContactTokenVer}, nil
 	}
 	if !bytes.Equal(st.OldKey, cur.AIK) {
@@ -230,33 +242,49 @@ func (s *Service) tryReset(ctx context.Context, q *reqauth.Request, in *wire.Res
 	if err != nil {
 		return nil, err
 	}
-	history, err := s.store.ResetHistory(ctx, cur.UserID)
+	next, dev, err := s.verifyReset(ctx, cur, st, reset, in.SignedList, in.Record)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkChain(history, cur.AIK, st.NewKey); err != nil {
+	n := &db.NewIdentity{
+		AIK: st.NewKey, Reset: db.Reset{Statement: in.Reset.Statement, Sig: in.Reset.Sig},
+		IntroToken: in.IntroToken, ContactHash: in.ContactToken.Hash,
+	}
+	entry := &journal.Entry{
+		Type: journal.Reset, UserID: cur.UserID,
+		List: in.List, ListSig: in.SignedList.Sig, Records: []wire.Bytes{in.Record},
+		Statement: in.Reset.Statement, StatementSig: in.Reset.Sig,
+		IntroToken: in.IntroToken, ContactHash: in.ContactToken.Hash,
+	}
+	if err := s.apply(ctx, cur, next, &db.ListChange{
+		List:        listRow(in.SignedList, next),
+		Add:         []db.NewDevice{{Device: db.Device{ID: dev.DeviceID, Record: in.Record}, Manifest: m}},
+		NewIdentity: n,
+		Entry:       s.entry(entry, func() { entry.IntroVer, entry.ContactVer = n.IntroTokenVer, n.ContactTokenVer }),
+	}); err != nil {
 		return nil, err
+	}
+	return &wire.ResetDone{V: wire.Version, IntroTokenVer: n.IntroTokenVer, ContactTokenVer: n.ContactTokenVer}, nil
+}
+
+// verifyReset checks a reset against the account and all its earlier resets.
+func (s *Service) verifyReset(ctx context.Context, cur *stored, st *account.Reset, reset *account.SignedReset, l wire.SignedList, record []byte) (*account.List, *account.Device, error) {
+	history, err := s.store.ResetHistory(ctx, cur.UserID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkChain(history, cur.AIK, st.NewKey); err != nil {
+		return nil, nil, err
 	}
 	chain := make([]account.SignedReset, len(history))
 	for i, r := range history {
 		chain[i] = account.SignedReset{Statement: r.Statement, Signature: r.Sig}
 	}
-	next, dev, err := account.VerifyReset(chain, cur.AIK, st.NewKey, cur.list, reset, in.List, in.SignedList.Sig, in.Record)
+	next, dev, err := account.VerifyReset(chain, cur.AIK, st.NewKey, cur.list, reset, l.List, l.Sig, record)
 	if err != nil {
-		return nil, verifyError(err, "reset")
+		return nil, nil, verifyError(err, "reset")
 	}
-	change := &db.ListChange{
-		List: listRow(in.SignedList, next),
-		Add:  []db.NewDevice{{Device: db.Device{ID: dev.DeviceID, Record: in.Record}, Manifest: m}},
-		NewIdentity: &db.NewIdentity{
-			AIK: st.NewKey, Reset: db.Reset{Statement: in.Reset.Statement, Sig: in.Reset.Sig},
-			IntroToken: in.IntroToken, ContactHash: in.ContactToken.Hash,
-		},
-	}
-	if err := s.apply(ctx, cur, next, change); err != nil {
-		return nil, err
-	}
-	return &wire.ResetDone{V: wire.Version, IntroTokenVer: change.NewIdentity.IntroTokenVer, ContactTokenVer: change.NewIdentity.ContactTokenVer}, nil
+	return next, dev, nil
 }
 
 // signer checks that q was signed by the device that a record describes.
@@ -319,7 +347,11 @@ func (s *Service) PutIntroToken(ctx context.Context, c *reqauth.Caller, in *wire
 	if len(in.Token) != tokenSize {
 		return invalid("token must be %d bytes", tokenSize)
 	}
-	return versionError(s.store.PutIntroToken(ctx, callerKey(c), in.Token, in.Ver), "token version must be one higher")
+	entry := s.entry(&journal.Entry{Type: journal.Intro, UserID: c.UserID, IntroToken: in.Token, IntroVer: in.Ver}, nil)
+	if err := s.store.PutIntroToken(ctx, callerKey(c), in.Token, in.Ver, entry); err != nil {
+		return versionError(err, staleVersion)
+	}
+	return s.settled(ctx)
 }
 
 // PutContactToken serves PUT /v2/account/contact-token.
@@ -327,9 +359,17 @@ func (s *Service) PutContactToken(ctx context.Context, c *reqauth.Caller, in *wi
 	if len(in.Hash) != tokenSize {
 		return invalid("hash must be %d bytes", tokenSize)
 	}
-	return versionError(s.store.PutContactToken(ctx, callerKey(c), in.Hash, in.Ver, in.StopPrevious, s.now().Add(s.cfg.TokenOverlap)),
-		"token version must be one higher")
+	until := s.now().Add(s.cfg.TokenOverlap)
+	entry := s.entry(&journal.Entry{
+		Type: journal.Contact, UserID: c.UserID, ContactHash: in.Hash, ContactVer: in.Ver, StopPrevious: in.StopPrevious, Until: until.UnixMilli(),
+	}, nil)
+	if err := s.store.PutContactToken(ctx, callerKey(c), in.Hash, in.Ver, in.StopPrevious, until, entry); err != nil {
+		return versionError(err, staleVersion)
+	}
+	return s.settled(ctx)
 }
+
+const staleVersion = "the token version must follow the stored one"
 
 func callerKey(c *reqauth.Caller) db.DeviceKey {
 	return db.DeviceKey{UserID: c.UserID, DeviceID: c.DeviceID}
@@ -356,14 +396,21 @@ func (s *Service) State(ctx context.Context, c *reqauth.Caller, start uint64) (*
 	if err != nil {
 		return nil, versionError(err, "")
 	}
-	push, err := s.store.PushActive(ctx, callerKey(c))
+	manifest, push, err := s.store.DeviceState(ctx, callerKey(c))
 	if err != nil {
 		return nil, versionError(err, "")
 	}
+	fp, err := account.AccountFingerprint(c.Device.UserID, a.AIK)
+	if err != nil {
+		return nil, fmt.Errorf("stored account key: %w", err)
+	}
+	list, intro := account.ListHash(a.List.Raw), sha256.Sum256(a.IntroToken)
 	return &wire.AccountState{
-		V: wire.Version, Username: a.Username,
-		IntroTokenVer: a.IntroTokenVer, ContactTokenVer: a.ContactTokenVer,
-		ListVersion: a.List.Version, StartCounter: before, PushActive: push,
+		V: wire.Version, Username: a.Username, AccountFP: fp[:],
+		ListVersion: a.List.Version, ListHash: list[:],
+		IntroTokenVer: a.IntroTokenVer, IntroTokenHash: intro[:],
+		ContactTokenVer: a.ContactTokenVer, ContactTokenHash: a.ContactHash,
+		ManifestID: manifest, StartCounter: before, PushActive: push,
 	}, nil
 }
 
@@ -384,7 +431,11 @@ func (s *Service) Delete(ctx context.Context, c *reqauth.Caller, in *wire.Delete
 	if err := account.VerifyDelete(cur.AIK, c.Device.UserID, in.TimestampMs, in.Sig); err != nil {
 		return verifyError(err, "deletion statement")
 	}
-	devices, err := s.store.DeleteAccount(ctx, cur.UserID, c.DeviceID, cur.AIK, int64(in.TimestampMs), in.Sig, s.now().Add(s.cfg.UsernameHold))
+	hold := s.now().Add(s.cfg.UsernameHold)
+	entry := s.entry(&journal.Entry{
+		Type: journal.Delete, UserID: cur.UserID, StatementTS: in.TimestampMs, StatementSig: in.Sig, Until: hold.UnixMilli(),
+	}, nil)
+	devices, err := s.store.DeleteAccount(ctx, cur.UserID, c.DeviceID, cur.AIK, int64(in.TimestampMs), in.Sig, hold, entry)
 	if errors.Is(err, db.ErrConflict) || errors.Is(err, db.ErrNotFound) {
 		return wire.Errorf(wire.CodeListConflict, "the account changed meanwhile")
 	}
@@ -394,7 +445,7 @@ func (s *Service) Delete(ctx context.Context, c *reqauth.Caller, in *wire.Delete
 	if s.events != nil {
 		s.events.DevicesRemoved(cur.UserID, devices)
 	}
-	return nil
+	return s.settled(ctx)
 }
 
 // Listed reports whether a device is in the current list.

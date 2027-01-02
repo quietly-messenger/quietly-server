@@ -2,10 +2,16 @@ package testkit
 
 import (
 	"context"
+	"encoding/hex"
+	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/quietly-messenger/quietly-server/internal/db"
@@ -21,6 +27,9 @@ type Server struct {
 	Home  *home.Server
 	Files string // the attachment directory
 	Stop  func() // ends the periodic work
+
+	cfg     *settings.Settings
+	current atomic.Pointer[home.Server] // serves the requests
 }
 
 // Settings are the defaults with cheap proofs of work and generous limits for
@@ -45,6 +54,7 @@ func Settings() *settings.Settings {
 		AttachmentLiveBytes: 5 << 30,
 		AttachmentAddrBytes: 2 << 30,
 		AttachmentAllBytes:  20 << 30,
+		JournalKeep:         90 * 24 * time.Hour,
 		WSPing:              time.Second,
 		WSIdle:              3 * time.Second,
 		WakePing:            time.Second,
@@ -62,27 +72,87 @@ func Start(t testing.TB, change func(*settings.Settings)) *Server {
 	pool := Pool(t)
 	cfg := Settings()
 	cfg.AttachmentDir = t.TempDir()
+	cfg.JournalFile = filepath.Join(t.TempDir(), "journal")
 	ts := httptest.NewUnstartedServer(nil)
 	cfg.Hosts = []string{ts.Listener.Addr().String()}
 	if change != nil {
 		change(cfg)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	srv, err := home.New(ctx, cfg, pool)
-	if err != nil {
+	s := &Server{Pool: pool, Store: db.New(pool), Files: cfg.AttachmentDir, cfg: cfg}
+	if err := s.Restart(t); err != nil {
 		t.Fatal(err)
 	}
-	ts.Config.Handler = srv
+	ts.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.current.Load().ServeHTTP(w, r) })
 	ts.Start()
+	t.Cleanup(func() {
+		s.Stop()
+		s.Home.Close()
+	})
 	t.Cleanup(ts.Close)
-	t.Cleanup(srv.Close)
-	go srv.Run(ctx)
-	s := &Server{URL: ts.URL, Pool: pool, Store: db.New(pool), Home: srv, Files: cfg.AttachmentDir, Stop: cancel}
-	if err := s.Store.SetRegistrationMode(ctx, "open"); err != nil {
+	s.URL = ts.URL
+	if err := s.Store.SetRegistrationMode(t.Context(), "open"); err != nil {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// Restart stops the server and starts another one on the same database and
+// files. If that fails, no server runs.
+func (s *Server) Restart(t testing.TB) error {
+	t.Helper()
+	if s.Home != nil {
+		s.Stop()
+		s.Home.Close()
+	}
+	srv, err := home.New(t.Context(), s.cfg, s.Pool)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { srv.Run(ctx); close(done) }()
+	s.Home, s.Stop = srv, func() { cancel(); <-done }
+	s.current.Store(srv)
+	return nil
+}
+
+// Journal is the path of the journal.
+func (s *Server) Journal() string { return s.cfg.JournalFile }
+
+// Backup copies the whole database, and the function that it returns puts that
+// copy back in place of what is there then.
+func (s *Server) Backup(t testing.TB) (restore func()) {
+	t.Helper()
+	var tables []string
+	rows, err := s.Pool.Query(t.Context(), `SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename NOT LIKE 'backup%'`)
+	if err == nil {
+		tables, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "backup_" + hex.EncodeToString(Random(4)) + "_"
+	for _, table := range tables {
+		s.Exec(t, `CREATE TABLE `+name+table+` AS TABLE `+table)
+	}
+	return func() {
+		t.Helper()
+		s.Exec(t, `TRUNCATE `+strings.Join(tables, ", "))
+		// The foreign keys ask for an order that the names do not tell.
+		left := tables
+		for len(left) > 0 {
+			var failed []string
+			for _, table := range left {
+				if _, err := s.Pool.Exec(t.Context(), `INSERT INTO `+table+` OVERRIDING SYSTEM VALUE TABLE `+name+table); err != nil {
+					failed = append(failed, table)
+				}
+			}
+			if len(failed) == len(left) {
+				t.Fatalf("cannot restore %v", failed)
+			}
+			left = failed
+		}
+	}
 }
 
 // Count runs a counting query.

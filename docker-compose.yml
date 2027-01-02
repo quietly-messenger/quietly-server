@@ -61,6 +61,10 @@ services:
       INTRO_QUEUE_MAX: ${INTRO_QUEUE_MAX:-200}
       CONTACT_PER_MINUTE: ${CONTACT_PER_MINUTE:-300}
       CONTACT_QUEUE_MAX: ${CONTACT_QUEUE_MAX:-5000}
+      # What saves accounts when an old backup of the database comes back. Put
+      # it on another disk than the database: JOURNAL_DIR (docs/OPERATING.md).
+      JOURNAL_FILE: /var/lib/quietly/journal/accounts.jsonl
+      JOURNAL_KEEP_DAYS: ${JOURNAL_KEEP_DAYS:-}
       ATTACHMENT_DIR: /var/lib/quietly/attachments
       ATTACHMENT_TTL_DAYS: ${ATTACHMENT_TTL_DAYS:-45}
       ATTACHMENT_TOTAL_MB: ${ATTACHMENT_TOTAL_MB:-20480}
@@ -84,6 +88,7 @@ services:
     volumes:
       - ${TLS_DIR:-./tls}:/etc/quietly/tls:ro
       - attachments:/var/lib/quietly/attachments
+      - ${JOURNAL_DIR:-journal}:/var/lib/quietly/journal
     ports:
       # Only this machine, where the TLS proxy is. SERVER_PORT=8080 opens it to
       # everybody, which is right only if the server does TLS itself.
@@ -94,3 +99,5 @@ volumes:
     name: quietly_postgres_data
   attachments:
     name: quietly_attachments
+  journal:
+    name: quietly_journal

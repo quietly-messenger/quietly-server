@@ -26,9 +26,9 @@ func TestMailboxLimits(t *testing.T) {
 	put("offer", maxOpening, "")
 	put("hello", 1, "")
 	put("reveal", 1, "")
-	put("grant", MaxBytes-maxOpening-1, wire.CodePayloadTooLarge)
-	put("grant", MaxBytes-maxOpening-2, "")
-	if s.total != MaxBytes {
+	put("grant", MaxBytes+1, wire.CodePayloadTooLarge)
+	put("grant", MaxBytes, "")
+	if s.total != maxOpening+2+MaxBytes {
 		t.Errorf("%d bytes counted", s.total)
 	}
 	now = now.Add(TTL - time.Millisecond)

@@ -18,6 +18,7 @@ const usage = `usage:
   quietly-server admin invite create [--uses 1] [--expires 7d] [--label TEXT]
   quietly-server admin invite list
   quietly-server admin invite revoke <id>
+  quietly-server admin journal forget
 `
 
 // ErrUsage means that the command line was not understood; the usage text was
@@ -40,6 +41,13 @@ func (c *Command) Run(ctx context.Context, args []string) error {
 	}
 	if len(args) >= 1 && args[0] == "invite" {
 		return c.invite(ctx, args[1:])
+	}
+	if len(args) == 2 && args[0] == "journal" && args[1] == "forget" {
+		if err := c.Store.ForgetJournal(ctx); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintln(c.Stdout, "the next start applies every entry of the journal that it finds")
+		return err
 	}
 	return c.usage()
 }

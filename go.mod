@@ -6,7 +6,7 @@ require (
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/jackc/pgx/v5 v5.11.0
-	github.com/quietly-messenger/quietly-crypto v0.0.0-20270102032054-31c7cfe35c06
+	github.com/quietly-messenger/quietly-crypto v0.0.0-20270102041554-bda64135f0e7
 )
 
 require (

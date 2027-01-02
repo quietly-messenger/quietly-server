@@ -107,6 +107,10 @@ func (s *Service) Serve(w http.ResponseWriter, r *http.Request, token []byte) er
 		slog.Warn("look for a pending wake", "error", err)
 	} else if pending {
 		c.wake(seq)
+	} else if started, err := s.store.StartRound(ctx, k, s.now()); err != nil {
+		slog.Warn("start a round of wakes", "error", err)
+	} else if started {
+		s.handle(ctx, job{device: k})
 	}
 	s.sockets.read(c, k)
 	return nil

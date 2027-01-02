@@ -58,6 +58,11 @@ type Settings struct {
 	AttachmentAddrBytes int64         // received per source address and day
 	AttachmentAllBytes  int64         // stored by the whole server
 
+	// JournalFile holds the changes of accounts since the last backups, or is ""
+	// if there is no journal.
+	JournalFile string
+	JournalKeep time.Duration
+
 	WSPing time.Duration
 	WSIdle time.Duration
 
@@ -173,6 +178,8 @@ func Load() (*Settings, error) {
 		AttachmentAddrBytes: r.megabytes("ATTACHMENT_ADDRESS_DAILY_MB", 2048, 100),
 		AttachmentAllBytes:  r.megabytes("ATTACHMENT_TOTAL_MB", 20480, 100),
 
+		JournalKeep: days(r.number("JOURNAL_KEEP_DAYS", 90, 1, 3650)),
+
 		WSPing: time.Duration(r.number("WS_PING_INTERVAL_S", 30, 1, 3600)) * time.Second,
 		WSIdle: time.Duration(r.number("WS_IDLE_TIMEOUT_S", 90, 2, 7200)) * time.Second,
 
@@ -184,6 +191,7 @@ func Load() (*Settings, error) {
 		RequestsPerMinute: r.number("REQUESTS_PER_MINUTE", 120, 1, 1_000_000),
 		LookupsPerHour:    r.number("BUNDLE_FETCH_PER_HOUR", 60, 1, 1_000_000),
 	}
+	r.journal(s)
 	r.addr(s)
 	r.hosts(s)
 	r.proxies(s)
@@ -206,6 +214,18 @@ func Load() (*Settings, error) {
 }
 
 func days(n int) time.Duration { return time.Duration(n) * 24 * time.Hour }
+
+// journal reads JOURNAL_FILE. Going without a journal has to be said, because
+// nobody would notice before the day when it is needed.
+func (r *reader) journal(s *Settings) {
+	switch v := os.Getenv("JOURNAL_FILE"); v {
+	case "":
+		r.fail("JOURNAL_FILE", "not set; give a file outside the database's disk if possible, or \"off\"")
+	case "off":
+	default:
+		s.JournalFile = v
+	}
+}
 
 func (r *reader) addr(s *Settings) {
 	if s.Addr == "" {

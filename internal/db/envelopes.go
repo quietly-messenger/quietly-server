@@ -73,9 +73,10 @@ func introAccepted(ctx context.Context, q querier, userID string, deviceID uint1
 }
 
 // Enqueue stores e if fewer than limit messages of its kind wait for the
-// device. For a message with the intro token, hash is its SHA-256 and remember
-// says how long a repeat gets the answer of the first; e then takes over the
-// id and time of that first one and stored is false.
+// device. Otherwise it counts e in the gap marker and returns ErrQueueFull. For
+// a message with the intro token, hash is its SHA-256 and remember says how long
+// a repeat gets the answer of the first, whether that was stored or not; e then
+// takes over the id and time of that first one and stored is false.
 func (s *Store) Enqueue(ctx context.Context, e *Envelope, limit int, w Wake, hash []byte, remember time.Time) (stored bool, err error) {
 	full := false
 	err = s.inTx(ctx, func(tx pgx.Tx) error {
@@ -113,7 +114,11 @@ func (s *Store) Enqueue(ctx context.Context, e *Envelope, limit int, w Wake, has
 					gap_since = COALESCE(gap_since, $4),
 					gap_until = $4
 				WHERE user_id = $1 AND device_id = $2`, e.UserID, e.DeviceID, e.Intro, e.ServerTS)
-			return err
+			if err != nil || !e.Intro {
+				return err
+			}
+			// A repeat gets the same answer as a repeat of a stored message.
+			return rememberIntro(ctx, tx, e, hash, remember)
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO envelopes (id, user_id, device_id, intro, quiet, sealed, server_ts, not_before, expires_at)
@@ -128,13 +133,7 @@ func (s *Store) Enqueue(ctx context.Context, e *Envelope, limit int, w Wake, has
 		if !e.Intro {
 			return nil
 		}
-		_, err := tx.Exec(ctx, `
-			INSERT INTO intro_accepted (user_id, device_id, sealed_hash, envelope_id, server_ts, expires_at)
-			VALUES ($1,$2,$3,$4,$5,$6)
-			ON CONFLICT (user_id, device_id, sealed_hash)
-			DO UPDATE SET envelope_id = excluded.envelope_id, server_ts = excluded.server_ts, expires_at = excluded.expires_at`,
-			e.UserID, e.DeviceID, hash, e.ID, e.ServerTS, remember)
-		return err
+		return rememberIntro(ctx, tx, e, hash, remember)
 	})
 	if err != nil {
 		return false, err
@@ -143,6 +142,16 @@ func (s *Store) Enqueue(ctx context.Context, e *Envelope, limit int, w Wake, has
 		return false, ErrQueueFull
 	}
 	return stored, nil
+}
+
+func rememberIntro(ctx context.Context, tx pgx.Tx, e *Envelope, hash []byte, until time.Time) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO intro_accepted (user_id, device_id, sealed_hash, envelope_id, server_ts, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6)
+		ON CONFLICT (user_id, device_id, sealed_hash)
+		DO UPDATE SET envelope_id = excluded.envelope_id, server_ts = excluded.server_ts, expires_at = excluded.expires_at`,
+		e.UserID, e.DeviceID, hash, e.ID, e.ServerTS, until)
+	return err
 }
 
 // planWake notes in the row of the device that a message wants to wake it
@@ -163,6 +172,12 @@ func planWake(ctx context.Context, tx pgx.Tx, e *Envelope, waiting int, w Wake) 
 		_, err = tx.Exec(ctx, `
 			UPDATE account_devices SET wake_next = $3, wake_count = 0 WHERE user_id = $1 AND device_id = $2`,
 			e.UserID, e.DeviceID, w.At)
+	default:
+		// If the last reminder is over, a new round begins. A round takes hours,
+		// so this happens less often than once an hour.
+		_, err = tx.Exec(ctx, `
+			UPDATE account_devices SET wake_next = $3, wake_count = 0
+			WHERE user_id = $1 AND device_id = $2 AND wake_next IS NULL`, e.UserID, e.DeviceID, w.At)
 	}
 	return err
 }
