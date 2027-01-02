@@ -93,20 +93,39 @@ func (s *Service) Serve(w http.ResponseWriter, r *http.Request, token []byte) er
 	if err != nil {
 		return nil //nolint:nilerr // Upgrade has answered
 	}
-	c := s.sockets.add(k, ws)
+	// The token may have been replaced, and a wake may have come, while this
+	// connection was not registered yet. It must not push out the connection of
+	// another device that has the id now.
+	ctx := context.WithoutCancel(r.Context())
+	var c *socket
+	known := func() bool {
+		again, err := find(ctx)
+		return err == nil && again == k
+	}
+	if !func() bool {
+		defer s.hold(k.UserID)()
+		if !known() {
+			return false
+		}
+		c = s.sockets.add(k, ws)
+		return known()
+	}() {
+		if c != nil {
+			s.sockets.remove(k, c)
+		}
+		_ = ws.Close()
+		return nil // the client tries again and gets the answer
+	}
 	defer s.sockets.remove(k, c)
 	go s.sockets.write(c)
-
-	// The token may have been replaced, and a wake may have come, while this
-	// connection was not registered yet.
-	ctx := context.WithoutCancel(r.Context())
-	if again, err := find(ctx); err != nil || again != k {
-		return nil //nolint:nilerr // the client tries again and gets the answer
-	}
 	if pending, seq, err := s.store.WakePending(ctx, k, s.now()); err != nil {
 		slog.Warn("look for a pending wake", "error", err)
 	} else if pending {
 		c.wake(seq)
+	} else if started, err := s.store.StartRound(ctx, k, s.now()); err != nil {
+		slog.Warn("start a round of wakes", "error", err)
+	} else if started {
+		s.handle(ctx, job{device: k})
 	}
 	s.sockets.read(c, k)
 	return nil

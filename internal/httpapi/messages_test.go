@@ -175,12 +175,13 @@ func TestQueuesAreSeparateAndReportGaps(t *testing.T) {
 	for range 3 {
 		testkit.Intro(t, bob, 4<<10).Send(t, s.URL).Want(t, 202, "")
 	}
-	r := testkit.Intro(t, bob, 4<<10).Send(t, s.URL).Want(t, 403, wire.CodeDeliveryRejected)
-	// A stranger cannot tell a full queue from a wrong token.
-	wrong := testkit.To(bob, 4<<10)
-	wrong.Token = testkit.Random(32)
-	if w := wrong.Send(t, s.URL); !bytes.Equal(w.Body, r.Body) || w.Status != r.Status {
-		t.Errorf("wrong token: %s, full queue: %s", w.Body, r.Body)
+	// A stranger does not learn that the queue is full, not even by asking again.
+	full := testkit.Intro(t, bob, 4<<10)
+	var first, second wire.MessageAccepted
+	full.Send(t, s.URL).Want(t, 202, "").JSON(t, &first)
+	full.Send(t, s.URL).Want(t, 202, "").JSON(t, &second)
+	if first.ID == "" || first.ServerTS == 0 || first != second {
+		t.Errorf("answers for a full queue: %+v and %+v", first, second)
 	}
 	// Strangers cannot push out contacts.
 	for range 5 {

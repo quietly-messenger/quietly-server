@@ -103,7 +103,7 @@ Signed by the primary. `records` holds one record for each device that is new in
 { "v": "quietly/2", "list": "…", "list_sig": "…", "records": [ "b64(3229)" ] }
 ```
 
-Errors: `forbidden` (not the primary), `list_conflict`, `device_limit_reached`, `suite_unsupported`, `signature_invalid`, `invalid_payload`. The primary device cannot hand over its role here; that is what a restore is for.
+Errors: `forbidden` (not the primary), `list_conflict`, `device_limit_reached`, `suite_unsupported`, `signature_invalid`, `invalid_payload`. The primary device cannot hand over its role here; that is what a restore is for. The version may be any number above the stored one. Here and in a registration, restore and reset, `timestamp_out_of_window` means that `issued_at` of the list is more than 5 minutes ahead of the server's clock. `rate_limited` after 100 lists of one device or 300 lists and restores under one account key in a day.
 
 ### `PUT /v2/devices/self/prekeys`
 
@@ -116,14 +116,19 @@ Errors: `forbidden` (not the primary), `list_conflict`, `device_limit_reached`, 
 { "v": "quietly/2", "hash": "b64(32)", "ver": 2, "stop_previous": false }
 ```
 
-Both tokens have versions, and the same rule holds for both: exactly one higher, or a repeat of what is stored. `stop_previous` is "stop now" of §11.1: it ends the overlap of all earlier contact tokens. It may also be set on a repeat of the current version. A replaced intro token stops working at once.
+Both tokens have versions, and the same rule holds for both: higher than the stored one by at most 1000, or a repeat of what is stored. Normally it is one higher. It may jump so that an account goes on after the operator had to restore a backup (§14.2). `stop_previous` is "stop now" of §11.1: it ends the overlap of all earlier contact tokens. It may also be set on a repeat of the current version. A replaced intro token stops working at once. A device can change each of them 100 times a day; more gets `rate_limited`.
 
 ### `GET /v2/account/state?start=N`
 
 ```json
-{ "v": "quietly/2", "username": "alice", "intro_token_ver": 1, "contact_token_ver": 1,
-  "device_list_version": 1, "start_counter": 6, "push_active": true }
+{ "v": "quietly/2", "username": "alice", "aik_fp": "b64(32)",
+  "device_list_version": 1, "device_list_hash": "b64(32)",
+  "intro_token_ver": 1, "intro_token_hash": "b64(32)",
+  "contact_token_ver": 1, "contact_token_hash": "b64(32)",
+  "manifest_id": 1, "start_counter": 6, "push_active": true }
 ```
+
+With the versions and hashes a device notices that the server went back to an older state, and sends again what it lacks (§14.2). `aik_fp` is the one of §3.4. `device_list_hash` is `H(list)`, as `dl` in a message has it. The two token hashes are SHA-256 of the token; for the contact token that is what was uploaded. `manifest_id` is the one of the device that asks, and 0 if the server has none of it.
 
 `start` is the start counter of §14.2 and may be left out. `start_counter` in the answer is the highest value stored **before** this request. Raise the counter before every attempt and not only once per start: after a lost answer, the same value would look like a restored copy.
 
@@ -132,6 +137,22 @@ Both tokens have versions, and the same rule holds for both: exactly one higher,
 ### `POST /v2/account/restore`
 
 `{ "v", "list", "list_sig" }` from a linked device. A fresh installation adds `record`, `manifest`, `manifest_sig` and `one_time_prekeys`, and signs with the key in `record`.
+
+The device that signs the request has to be the primary of the list. Repeating the same bytes succeeds. Errors: `list_conflict` (the account has another key or a newer list by now), `signature_invalid`, `invalid_payload`, `device_limit_reached`, `rate_limited` after 100 restores in a day.
+
+**Repairing an account after the server went back** to an older state (§14.2) is the same call with the current list, unchanged, and what the server lacks:
+
+```json
+{ "v": "quietly/2", "list": "…", "list_sig": "…", "records": [ "b64(3229)", … ],
+  "resets": [ { "statement": "b64(4018)", "sig": "b64(3373)" }, … ],
+  "intro_token": { "token": "b64(32)", "ver": 101 },
+  "contact_token": { "hash": "b64(32)", "ver": 102 } }
+```
+
+- `resets` are the statements that the server lacks, in order; the first one is signed by the account key that the server has. With them, `records` has the record of **every** device in the list, and both tokens are required and taken as they are. All devices of the old key go, and no version or device id is compared. `list_conflict` means that `resets` does not start at the key of the server: fetch the identity again.
+- Without `resets`, if the server has the same key and only another primary, `records` needs the devices that the server does not know. Others may come along. Tokens are ignored; send them with the calls above if the server has older ones.
+- `record` with a manifest is for a fresh installation. Here all records go into `records`, and every device then uploads a new manifest; until then it is `device_not_ready`.
+- A request has at most 256 KiB, which is room for about 20 statements.
 
 ### `POST /v2/account/reset`
 
@@ -144,9 +165,11 @@ Signed with the key in `record`, the record of the one new device.
   "intro_token": "b64(32)", "contact_token": { "hash": "b64(32)" } }
 ```
 
-`200`: `{ "v", "intro_token_ver": 2, "contact_token_ver": 3 }`. The new key is inside the statement. The server gives the new tokens the next versions, because a fresh installation may not know the old ones. Earlier contact tokens stop working at once, without overlap. The wake token and the push endpoint went with the old devices. Repeating the same bytes succeeds.
+`200`: `{ "v", "intro_token_ver": 101, "contact_token_ver": 102 }`. The new key is inside the statement. The server gives the new tokens versions that are 100 higher than the stored ones (or begins at 1 if those were above 2^31), because a fresh installation may not know the old ones. Earlier contact tokens stop working at once, without overlap. The wake token and the push endpoint went with the old devices. Repeating the same bytes succeeds.
 
-Errors: `list_conflict` (the account has another key or list by now), `signature_invalid`, `invalid_payload` (also for a key that the account had before), `forbidden` after 256 resets, `suite_unsupported`.
+Version and device ids in the list are not compared with the stored ones. The one device of the list signs the request.
+
+Errors: `list_conflict` (the account has another key by now), `signature_invalid`, `invalid_payload` (also for a key that the account had before), `forbidden` after 256 resets, `rate_limited` after 10 resets and repairs in a day, `suite_unsupported`.
 
 ### `DELETE /v2/account`
 
@@ -172,7 +195,7 @@ Not signed. Headers `X-Quietly-Version` and `X-Quietly-Delivery-Token: <b64(32)>
 | `payload_too_large` | above 64 KiB, or above 16 KiB with the intro token |
 | `invalid_payload` | not one of the padded sizes |
 | `rate_limited` with `Retry-After` | too many messages for this recipient, try later |
-| `queue_full` (429) | the queue for contacts of this device is full. With the intro token a full queue gives `delivery_rejected` |
+| `queue_full` (429) | the queue for contacts of this device is full. A full queue for strangers gives the same `202` as a stored message, and only the gap marker of the recipient counts it |
 
 ### `GET /v2/messages?limit=100`
 
@@ -212,7 +235,7 @@ Nothing is pushed on connecting: connect first, then fetch the queue. The server
 
 WebSocket with the header `X-Quietly-Wake-Token: <b64(32)>`, the token itself. `forbidden` if it is unknown. The only frame is the text `{"type":"wake"}`. The server pings every 4 minutes and closes a connection that is silent for 15; answer its pings, which WebSocket libraries do by themselves, and send nothing else.
 
-A wake comes for the first message that is not quiet, then after 15 minutes, 1 hour and 6 hours as long as such a message waits. The next cycle begins with the first message after all of them were **acknowledged**. If only some were, it begins 30 seconds after that ack, so acknowledge everything that `remaining` announces. For messages with the intro token there is at most one wake per hour; one that arrives earlier waits for the end of the hour. The server pings right after a wake; if no pong comes, it repeats the wake when the socket is opened again. So a wake may come twice and is never lost with a dead connection. A device that is connected to `/v2/ws` is woken only if it does not acknowledge a message within 30 seconds.
+A wake comes for the first message that is not quiet, then after 15 minutes, 1 hour and 6 hours as long as such a message waits. The next cycle begins with the first message after all of them were **acknowledged**. If only some were, it begins 30 seconds after that ack, so acknowledge everything that `remaining` announces. After the last reminder it also begins when another message arrives, or when the wake socket is opened and messages from contacts still wait. For messages with the intro token there is at most one wake per hour; one that arrives earlier waits for the end of the hour. The server pings right after a wake; if no pong comes, it repeats the wake when the socket is opened again. So a wake may come twice and is never lost with a dead connection. A device that is connected to `/v2/ws` is woken only if it does not acknowledge a message within 30 seconds.
 
 ### `PUT /v2/devices/self/push`
 
@@ -234,7 +257,7 @@ The id of the mailbox is in the header `X-Quietly-Link: <b64(16)>`. Nothing is s
 | `GET /v2/link/{field}` | the raw bytes, or `not_found` as long as the field is not there. Ask again every two seconds |
 | `DELETE /v2/link` | `204`, always |
 
-The offer opens the mailbox, and five minutes later it is gone. `offer`, `hello` and `reveal` have at most 16 KiB each, the whole mailbox 256 KiB. One address can open 20 mailboxes per hour. A restart of the server loses open mailboxes; start again with a new code.
+The offer opens the mailbox, and five minutes later it is gone. `offer`, `hello` and `reveal` have at most 16 KiB each, `grant` 256 KiB. One address can open 20 mailboxes per hour. A restart of the server loses open mailboxes; start again with a new code.
 
 ## Attachments
 

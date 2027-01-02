@@ -81,7 +81,7 @@ func scanAccount(row pgx.Row) (*Account, error) {
 // ErrInviteInvalid, ErrUsernameTaken or ErrIDReserved without side effects.
 // inviteHash is the hash of the invite that pays for the account, or nil if
 // none is needed.
-func (s *Store) CreateAccount(ctx context.Context, a *Account, d *NewDevice, inviteHash []byte) error {
+func (s *Store) CreateAccount(ctx context.Context, a *Account, d *NewDevice, inviteHash []byte, entry Entry) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
 		if inviteHash != nil {
 			if err := useInvite(ctx, tx, inviteHash); err != nil {
@@ -118,7 +118,10 @@ func (s *Store) CreateAccount(ctx context.Context, a *Account, d *NewDevice, inv
 		if held {
 			return ErrUsernameTaken
 		}
-		return insertDevice(ctx, tx, a.UserID, d)
+		if err := insertDevice(ctx, tx, a.UserID, d); err != nil {
+			return err
+		}
+		return note(ctx, tx, a.UserID, a.AIK, entry)
 	})
 }
 
@@ -235,26 +238,32 @@ type ListChange struct {
 	// Remove names the devices that leave the list. Their prekeys, queues and
 	// tokens go with them in the same transaction (§3.3).
 	Remove []uint16
-	// NewIdentity is set for an identity reset (§3.6).
+	// NewIdentity is set if the account key changes (§3.6, §14.2).
 	NewIdentity *NewIdentity
+	// Entry is for the journal.
+	Entry Entry
 }
 
-// NewIdentity replaces the account key and both delivery tokens. The versions
-// of the tokens go on counting.
+// NewIdentity replaces the account key and both delivery tokens.
 type NewIdentity struct {
 	AIK         []byte
-	Reset       Reset
+	Resets      []Reset // from the stored key to AIK
 	IntroToken  []byte
 	ContactHash []byte
 
-	// Set by ApplyList.
+	// If these are 0, ApplyList sets them to versions after the stored ones.
 	IntroTokenVer   uint32
 	ContactTokenVer uint32
 }
 
 // ApplyList applies a list change, or returns ErrConflict or ErrNotFound.
 func (s *Store) ApplyList(ctx context.Context, c *ListChange) error {
-	return s.inTx(ctx, func(tx pgx.Tx) error { return applyList(ctx, tx, c) })
+	return s.inTx(ctx, func(tx pgx.Tx) error {
+		if err := applyList(ctx, tx, c); err != nil {
+			return err
+		}
+		return note(ctx, tx, c.UserID, c.ExpectAIK, c.Entry)
+	})
 }
 
 func applyList(ctx context.Context, tx pgx.Tx, c *ListChange) error {
@@ -291,35 +300,62 @@ func applyList(ctx context.Context, tx pgx.Tx, c *ListChange) error {
 	return replaceIdentity(ctx, tx, c.UserID, c.NewIdentity)
 }
 
+// resetJump is added to the versions of the tokens by a reset. The fresh
+// installation does not know what the old phone may have used after the last
+// backup (§3.6).
+const resetJump = 100
+
+// usedUp is where the versions of the tokens begin anew with the next account
+// key. Nobody gets there but on purpose, and it must not outlive the key.
+const usedUp = 1 << 31
+
 func replaceIdentity(ctx context.Context, tx pgx.Tx, userID string, n *NewIdentity) error {
 	if err := tx.QueryRow(ctx, `
 		UPDATE accounts SET aik = $2,
-			intro_token = $3, intro_token_ver = intro_token_ver + 1,
-			contact_hash = $4, contact_token_ver = contact_token_ver + 1
+			intro_token = $3, intro_token_ver = CASE
+				WHEN $6::bigint > 0 THEN $6 WHEN intro_token_ver > $8::bigint THEN 1 ELSE intro_token_ver + $5::bigint END,
+			contact_hash = $4, contact_token_ver = CASE
+				WHEN $7::bigint > 0 THEN $7 WHEN contact_token_ver > $8 THEN 1 ELSE contact_token_ver + $5 END
 		WHERE user_id = $1 RETURNING intro_token_ver, contact_token_ver`,
-		userID, n.AIK, n.IntroToken, n.ContactHash).Scan(&n.IntroTokenVer, &n.ContactTokenVer); err != nil {
+		userID, n.AIK, n.IntroToken, n.ContactHash, resetJump, int64(n.IntroTokenVer), int64(n.ContactTokenVer), usedUp).Scan(&n.IntroTokenVer, &n.ContactTokenVer); err != nil {
 		return err
 	}
 	// No overlap: whoever had the old phone may have the tokens.
 	if _, err := tx.Exec(ctx, `DELETE FROM old_contact_tokens WHERE user_id = $1`, userID); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO identity_resets (user_id, seq, statement, sig)
-		SELECT $1, count(*) + 1, $2, $3 FROM identity_resets WHERE user_id = $1`,
-		userID, n.Reset.Statement, n.Reset.Sig)
-	return err
+	for _, r := range n.Resets {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO identity_resets (user_id, seq, statement, sig)
+			SELECT $1, count(*) + 1, $2, $3 FROM identity_resets WHERE user_id = $1`,
+			userID, r.Statement, r.Sig); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// maxTokenJump is how much higher than the stored one the version of a token may
+// be. It is more than 1 so that an account goes on after an older database was
+// restored (§11.1).
+const maxTokenJump = 1000
+
+func follows(k DeviceKey, ver, stored uint32) bool {
+	if k.DeviceID == 0 {
+		return ver > stored // it was accepted before, perhaps with a repair
+	}
+	return ver > stored && uint64(ver) <= uint64(stored)+maxTokenJump
 }
 
 // PutIntroToken replaces the intro token if ver follows the stored version. A
-// repeat of what is stored succeeds.
-func (s *Store) PutIntroToken(ctx context.Context, k DeviceKey, token []byte, ver uint32) error {
+// repeat of what is stored succeeds. Device 0 stands for the journal.
+func (s *Store) PutIntroToken(ctx context.Context, k DeviceKey, token []byte, ver uint32, entry Entry) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
-		var cur []byte
+		var cur, aik []byte
 		var curVer uint32
 		if err := tx.QueryRow(ctx, `
-			SELECT intro_token, intro_token_ver FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
-			k.UserID).Scan(&cur, &curVer); err != nil {
+			SELECT intro_token, intro_token_ver, aik FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
+			k.UserID).Scan(&cur, &curVer, &aik); err != nil {
 			return notFound(err)
 		}
 		if err := stillListed(ctx, tx, k); err != nil {
@@ -328,19 +364,26 @@ func (s *Store) PutIntroToken(ctx context.Context, k DeviceKey, token []byte, ve
 		if ver == curVer && bytes.Equal(token, cur) {
 			return nil
 		}
-		if uint64(ver) != uint64(curVer)+1 {
+		if !follows(k, ver, curVer) {
 			return ErrConflict
 		}
-		_, err := tx.Exec(ctx, `UPDATE accounts SET intro_token = $2, intro_token_ver = $3 WHERE user_id = $1`,
-			k.UserID, token, ver)
-		return err
+		if _, err := tx.Exec(ctx, `UPDATE accounts SET intro_token = $2, intro_token_ver = $3 WHERE user_id = $1`,
+			k.UserID, token, ver); err != nil {
+			return err
+		}
+		return note(ctx, tx, k.UserID, aik, entry)
 	})
 }
 
 // stillListed returns ErrNotFound if the device was removed after its request
 // was authenticated. The account row has to be locked: a change of the list
 // takes that lock, so the answer stays true until the end of the transaction.
+//
+// Device 0 stands for the journal, which has changes that were accepted before.
 func stillListed(ctx context.Context, tx pgx.Tx, k DeviceKey) error {
+	if k.DeviceID == 0 {
+		return nil
+	}
 	var one int
 	return notFound(tx.QueryRow(ctx, `SELECT 1 FROM account_devices WHERE user_id = $1 AND device_id = $2`,
 		k.UserID, k.DeviceID).Scan(&one))
@@ -354,20 +397,20 @@ const maxOldTokens = 16
 // PutContactToken replaces the contact token if ver follows the stored version.
 // The old one keeps working until overlapEnd, unless stopPrevious is set, which
 // ends the overlap of all earlier tokens and is allowed on a repeat too.
-func (s *Store) PutContactToken(ctx context.Context, k DeviceKey, hash []byte, ver uint32, stopPrevious bool, overlapEnd time.Time) error {
+func (s *Store) PutContactToken(ctx context.Context, k DeviceKey, hash []byte, ver uint32, stopPrevious bool, overlapEnd time.Time, entry Entry) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
-		var cur []byte
+		var cur, aik []byte
 		var curVer uint32
 		if err := tx.QueryRow(ctx, `
-			SELECT contact_hash, contact_token_ver FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
-			k.UserID).Scan(&cur, &curVer); err != nil {
+			SELECT contact_hash, contact_token_ver, aik FROM accounts WHERE user_id = $1 FOR NO KEY UPDATE`,
+			k.UserID).Scan(&cur, &curVer, &aik); err != nil {
 			return notFound(err)
 		}
 		if err := stillListed(ctx, tx, k); err != nil {
 			return err
 		}
 		repeat := ver == curVer && bytes.Equal(hash, cur)
-		if !repeat && uint64(ver) != uint64(curVer)+1 {
+		if !repeat && !follows(k, ver, curVer) {
 			return ErrConflict
 		}
 		if !repeat {
@@ -381,19 +424,27 @@ func (s *Store) PutContactToken(ctx context.Context, k DeviceKey, hash []byte, v
 				return err
 			}
 		}
-		oldest := int64(ver) - maxOldTokens
+		keep := maxOldTokens
 		if stopPrevious {
-			oldest = int64(ver)
+			keep = 0
 		}
-		_, err := tx.Exec(ctx, `DELETE FROM old_contact_tokens WHERE user_id = $1 AND ver < $2`, k.UserID, oldest)
-		return err
+		tag, err := tx.Exec(ctx, `
+			DELETE FROM old_contact_tokens WHERE user_id = $1 AND ver NOT IN (
+				SELECT ver FROM old_contact_tokens WHERE user_id = $1 ORDER BY ver DESC LIMIT $2)`, k.UserID, keep)
+		if err != nil {
+			return err
+		}
+		if repeat && tag.RowsAffected() == 0 {
+			return nil // nothing has changed
+		}
+		return note(ctx, tx, k.UserID, aik, entry)
 	})
 }
 
 // DeleteAccount removes an account and everything that belongs to it, reserves
-// its id for good and its username until holdUntil. by is the device that asks. It returns the devices that
-// the account had.
-func (s *Store) DeleteAccount(ctx context.Context, userID string, by uint16, expectAIK []byte, statementTS int64, statement []byte, holdUntil time.Time) (devices []uint16, err error) {
+// its id for good and its username until holdUntil. by is the device that asks,
+// or 0 for the journal. It returns the devices that the account had.
+func (s *Store) DeleteAccount(ctx context.Context, userID string, by uint16, expectAIK []byte, statementTS int64, statement []byte, holdUntil time.Time, entry Entry) (devices []uint16, err error) {
 	err = s.inTx(ctx, func(tx pgx.Tx) error {
 		var aik []byte
 		var username string
@@ -432,7 +483,10 @@ func (s *Store) DeleteAccount(ctx context.Context, userID string, by uint16, exp
 			INSERT INTO username_reservations (username, until) VALUES ($1, $2)
 			ON CONFLICT (username) DO UPDATE SET until = greatest(username_reservations.until, excluded.until)`,
 			username, holdUntil)
-		return err
+		if err != nil {
+			return err
+		}
+		return note(ctx, tx, userID, aik, entry)
 	})
 	return devices, err
 }

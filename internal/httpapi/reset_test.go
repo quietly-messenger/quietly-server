@@ -70,7 +70,7 @@ func TestReset(t *testing.T) {
 	fresh, in := prepareReset(t, old, s.URL, key)
 	var done wire.ResetDone
 	sendReset(fresh, in).Want(t, 200, "").JSON(t, &done)
-	if done.IntroTokenVer != 2 || done.ContactTokenVer != 3 {
+	if done.IntroTokenVer != 101 || done.ContactTokenVer != 102 { // 100 after the stored ones (§3.6)
 		t.Errorf("token versions %+v", done)
 	}
 	sendReset(fresh, in).Want(t, 200, "") // the answer may have been lost
@@ -111,7 +111,7 @@ func TestReset(t *testing.T) {
 	if got := fresh.Fetch(); len(got.Messages) != 2 {
 		t.Errorf("%d messages", len(got.Messages))
 	}
-	fresh.Call(http.MethodPut, "/v2/account/contact-token", &wire.PutContactToken{V: wire.Version, Hash: testkit.Random(32), Ver: 4}).Want(t, 204, "")
+	fresh.Call(http.MethodPut, "/v2/account/contact-token", &wire.PutContactToken{V: wire.Version, Hash: testkit.Random(32), Ver: 103}).Want(t, 204, "")
 }
 
 func TestResetRefusals(t *testing.T) {
@@ -160,7 +160,7 @@ func TestConcurrentResets(t *testing.T) {
 	s := testkit.Start(t, nil)
 	phone := testkit.Register(t, s.URL, "alice")
 	var wg sync.WaitGroup
-	var won atomic.Int32
+	var won, listed atomic.Int32
 	for range 4 {
 		_, key := newCode(t)
 		d, in := prepareReset(t, phone.Acc, s.URL, key)
@@ -174,12 +174,13 @@ func TestConcurrentResets(t *testing.T) {
 	list := &wire.PutDeviceList{V: wire.Version, SignedList: phone.Acc.Next(t, nil, phone.Entry(true), pc.Entry(false)), Records: []wire.Bytes{pc.Rec}}
 	wg.Go(func() {
 		if phone.Call(http.MethodPut, "/v2/device-list", list).Status == 204 {
-			won.Add(1)
+			listed.Add(1)
 		}
 	})
 	wg.Wait()
-	if won.Load() != 1 {
-		t.Errorf("%d changes of one version succeeded", won.Load())
+	// A reset may follow the list, but not the other way round.
+	if won.Load() != 1 || listed.Load() > 1 {
+		t.Errorf("%d resets and %d lists succeeded", won.Load(), listed.Load())
 	}
 	verifyIdentity(t, phone.Acc, testkit.Get(t, s.URL+"/v2/users/alice"), phone.Acc.AIK.PublicKey())
 }
@@ -307,4 +308,16 @@ func TestDeletionAfterAReset(t *testing.T) {
 	if err := account.VerifyDelete(key.PublicKey(), phone.Acc.ID, e.Deleted.TimestampMs, e.Deleted.Sig); err != nil {
 		t.Errorf("the statement does not verify: %v", err)
 	}
+}
+
+// Whoever has an infected linked device cannot use up the versions of the
+// tokens, so that the owner could not reset the account.
+func TestResetAtTheLastVersion(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	d := testkit.Register(t, s.URL, "alice")
+	s.Exec(t, `UPDATE accounts SET intro_token_ver = 4294967290, contact_token_ver = 4294967290`)
+	_, key := newCode(t)
+	fresh, in := prepareReset(t, d.Acc, s.URL, key)
+	sendReset(fresh, in).Want(t, 200, "")
 }

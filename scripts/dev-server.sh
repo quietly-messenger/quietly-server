@@ -59,6 +59,8 @@ go build -o "$tmp/quietly-server" ./cmd/server
 # Android emulator sees it; with "adb reverse" a phone uses localhost.
 export SERVER_HOSTS="${SERVER_HOSTS:-localhost:$port,127.0.0.1:$port,10.0.2.2:$port}"
 export SERVER_ADDR="127.0.0.1:$port"
+if [ -n "$pg" ]; then journal="$tmp/journal"; else journal=off; fi # a database that stays needs one that stays
+export JOURNAL_FILE="${JOURNAL_FILE:-$journal}"
 export ATTACHMENT_DIR="${ATTACHMENT_DIR:-$tmp/attachments}"
 export PUSH_ALLOW_INSECURE_DEV="${PUSH_ALLOW_INSECURE_DEV:-true}"
 export POW_DIFFICULTY="${POW_DIFFICULTY:-8}"

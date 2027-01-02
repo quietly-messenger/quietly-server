@@ -200,11 +200,23 @@ type PutContactToken struct {
 
 // AccountState is the response to GET /v2/account/state.
 type AccountState struct {
-	V               string `json:"v"`
-	Username        string `json:"username"`
-	IntroTokenVer   uint32 `json:"intro_token_ver"`
-	ContactTokenVer uint32 `json:"contact_token_ver"`
-	ListVersion     uint32 `json:"device_list_version"`
+	V        string `json:"v"`
+	Username string `json:"username"`
+
+	// Versions and hashes let a device notice that the server was set back to
+	// an older state, and what it lacks (§14.2). AccountFP is aik_fp of §3.4,
+	// and ListHash is H(list) as in the dl field of a message. The others are
+	// SHA-256.
+	AccountFP        Bytes  `json:"aik_fp"`
+	ListVersion      uint32 `json:"device_list_version"`
+	ListHash         Bytes  `json:"device_list_hash"`
+	IntroTokenVer    uint32 `json:"intro_token_ver"`
+	IntroTokenHash   Bytes  `json:"intro_token_hash"`
+	ContactTokenVer  uint32 `json:"contact_token_ver"`
+	ContactTokenHash Bytes  `json:"contact_token_hash"`
+	// ManifestID is that of the calling device, or 0 if the server has none.
+	ManifestID uint32 `json:"manifest_id"`
+
 	// StartCounter is the highest value stored before this request.
 	StartCounter uint64 `json:"start_counter"`
 	// PushActive says whether the server uses the push endpoint of this device.
@@ -218,7 +230,28 @@ type Restore struct {
 	V string `json:"v"`
 	SignedList
 	Record Bytes `json:"record,omitempty"`
+	// Records are those of devices in the list that the server lacks. With
+	// Resets they are those of all devices in the list.
+	Records []Bytes `json:"records,omitempty"`
 	SignedManifest
+
+	// Resets are the statements that the server lacks, because it was set back
+	// to an older state (§14.2). Both tokens come with them.
+	Resets       []ResetStatement `json:"resets,omitempty"`
+	IntroToken   *IntroToken      `json:"intro_token,omitempty"`
+	ContactToken *ContactToken    `json:"contact_token,omitempty"`
+}
+
+// IntroToken is an intro token with its version.
+type IntroToken struct {
+	Token Bytes  `json:"token"`
+	Ver   uint32 `json:"ver"`
+}
+
+// ContactToken is the hash of a contact token with its version.
+type ContactToken struct {
+	Hash Bytes  `json:"hash"`
+	Ver  uint32 `json:"ver"`
 }
 
 // Reset is POST /v2/account/reset (§3.6): the old key hands the account over to

@@ -203,7 +203,7 @@ func (s *Service) Submit(ctx context.Context, addr string, token []byte, in *wir
 		if e.Intro {
 			// Everybody has this token. Telling them would show when the phone
 			// empties its queue (§11.2).
-			return nil, rejected()
+			return accepted(e.ID, e.ServerTS), nil
 		}
 		return nil, wire.Errorf(wire.CodeQueueFull, "the recipient's queue is full")
 	case err != nil:

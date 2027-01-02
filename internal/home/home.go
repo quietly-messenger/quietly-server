@@ -20,6 +20,7 @@ import (
 	"github.com/quietly-messenger/quietly-server/internal/blobs"
 	"github.com/quietly-messenger/quietly-server/internal/db"
 	"github.com/quietly-messenger/quietly-server/internal/httpapi"
+	"github.com/quietly-messenger/quietly-server/internal/journal"
 	"github.com/quietly-messenger/quietly-server/internal/live"
 	"github.com/quietly-messenger/quietly-server/internal/mailbox"
 	"github.com/quietly-messenger/quietly-server/internal/registry"
@@ -33,11 +34,13 @@ import (
 // Server is a home server without its listener.
 type Server struct {
 	// Router serves /v2. Other routes may be added before it is used.
-	Router chi.Router
-	store  *db.Store
-	hub    *live.Hub
-	blobs  *blobs.Service
-	waker  *wake.Service
+	Router  chi.Router
+	store   *db.Store
+	hub     *live.Hub
+	blobs   *blobs.Service
+	waker   *wake.Service
+	journal *journal.Journal // nil without one
+	keep    time.Duration
 }
 
 // maxOpenUploads is how many uploads for one recipient may be unfinished at a
@@ -65,8 +68,10 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 	if err != nil {
 		return nil, err
 	}
+	auth := reqauth.New(store, cfg.Hosts, cfg.AuthSkew)
 	waker := wake.New(store, sender, wake.Options{
 		Ping: cfg.WakePing, Idle: cfg.WakeIdle, AllowInsecureDev: cfg.PushInsecureDev, Scan: cfg.WakeScan,
+		Hold: auth.Shared,
 	})
 	arrived := func(e *wire.Envelope) {
 		if !e.Quiet {
@@ -111,7 +116,6 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 		return nil, err
 	}
 
-	auth := reqauth.New(store, cfg.Hosts, cfg.AuthSkew)
 	reg := registry.New(store, auth, registry.Config{
 		PowSecret:    secret,
 		PowBits:      cfg.PowBits,
@@ -120,6 +124,18 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 		TokenOverlap: cfg.TokenOverlap,
 		UsernameHold: cfg.UsernameHold,
 	}, connections{hub, waker})
+	s := &Server{Router: chi.NewRouter(), store: store, hub: hub, blobs: files, waker: waker, keep: cfg.JournalKeep}
+	if cfg.JournalFile != "" {
+		if s.journal, err = journal.Open(ctx, store, cfg.JournalFile, reg.Replay); err != nil {
+			return nil, fmt.Errorf("journal: %w", err)
+		}
+		reg.UseJournal(s.journal)
+	} else {
+		if err := journal.Without(ctx, store); err != nil {
+			return nil, fmt.Errorf("journal: %w", err)
+		}
+		slog.Warn("no journal of account changes (JOURNAL_FILE=off): after a restored backup, accounts can be lost")
+	}
 	api := httpapi.New(httpapi.Options{
 		TrustedProxies:    cfg.TrustedProxies,
 		RequestsPerMinute: cfg.RequestsPerMinute,
@@ -138,7 +154,6 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 		Mode: func(ctx context.Context) (registry.Mode, error) { return registry.CurrentMode(ctx, store) },
 	})
 
-	s := &Server{Router: chi.NewRouter(), store: store, hub: hub, blobs: files, waker: waker}
 	api.Register(s.Router)
 	return s, nil
 }
@@ -146,10 +161,14 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.Router.ServeHTTP(w, r) }
 
-// Close ends the WebSocket connections, which an HTTP shutdown does not do.
+// Close ends the WebSocket connections, which an HTTP shutdown does not do, and
+// closes the journal. There may be no requests any more.
 func (s *Server) Close() {
 	s.hub.Close()
 	s.waker.Close()
+	if s.journal != nil {
+		s.journal.Close()
+	}
 }
 
 // connections passes changes of an account on to both kinds of sockets.
@@ -191,5 +210,10 @@ func (s *Server) Run(ctx context.Context) {
 
 // Tidy removes what has expired.
 func (s *Server) Tidy(ctx context.Context) error {
-	return errors.Join(s.store.Cleanup(ctx, time.Now()), s.blobs.Cleanup(ctx))
+	err := errors.Join(s.store.Cleanup(ctx, time.Now()), s.blobs.Cleanup(ctx))
+	if s.journal != nil {
+		// Flush writes what a request could not, if nobody has come since.
+		err = errors.Join(err, s.journal.Flush(ctx), s.journal.Prune(time.Now(), s.keep))
+	}
+	return err
 }

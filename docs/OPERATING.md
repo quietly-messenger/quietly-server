@@ -32,6 +32,7 @@ For whoever runs the server. What the server can and cannot see is in [THREAT_MO
 - [ ] `ATTACHMENT_TOTAL_MB` fits the disk with room to spare. Above it uploads are refused and messages go on. A disk that is full stops everything.
 - [ ] `ATTACHMENT_DIR` is used by one server process only.
 - [ ] Database backups exist, are encrypted, and are deleted after a while. They hold waiting messages in encrypted form, intro tokens and metadata. Leave the attachments out: they expire anyway.
+- [ ] The journal of account changes is **on another disk** than the database: set `JOURNAL_DIR` in `.env` to a directory there that belongs to user 10001 (`install -d -o 10001 -g 10001 -m 700 /mnt/other-disk/quietly-journal`). With the default, a volume beside the database, it helps when a backup is restored but not when the disk is lost. See "The journal".
 
 ## Commands
 
@@ -42,23 +43,44 @@ quietly-server admin registration show | open | invite | closed
 quietly-server admin invite create [--uses 1] [--expires 7d] [--label TEXT]
 quietly-server admin invite list
 quietly-server admin invite revoke <id>
+quietly-server admin journal forget      # only when the server does not start because of it, see below
 ```
 
 `create` prints the code once. Hand it over in person or through a channel you trust. At most 100 uses and 90 days. Do not write names into labels: together with the day an account was created, a label says who was invited. `closed` also stops invites that were handed out already. None of the modes touches existing accounts.
 
 There is no command to read, reset or take over an account. The server cannot do it.
 
+## The journal
+
+The server writes every accepted change of an account (registration, device list, restore, reset, deletion, tokens) into a file outside the database, `accounts.jsonl`, before it tells the app that the change was accepted. When it starts on a database that is older than the file, it checks the signatures of what is missing and applies it, before it accepts requests. So a restored backup does not bring back devices and account keys that were replaced since.
+
+- **A write that fails** gives the app an error, and the app repeats the change. So a full or missing journal disk stops registrations and changes of accounts. Messages go on. Once the disk has room again, the server writes what is missing by itself.
+- **Entries are kept for 90 days** (`JOURNAL_KEEP_DAYS`). That has to be longer than the age of the oldest backup that you would restore. Once a day at most, older ones are dropped, and for that the disk needs room for a second copy. Watch its size: a registration takes about 12 kB, a device list 10 to 30 kB. An account can change its list 300 times a day under one key, which is about 8 MB, and it can replace its key 10 times a day.
+- **What is in it:** user ids, usernames, public keys, device lists, intro tokens, hashes of contact tokens, and when each change was made. No messages, no addresses, no invites. Accounts that were deleted stay in it until the time is over. Treat it like a database backup.
+- **Copy it** as often as you like while the server runs. A copy may end in the middle of a line.
+- **One server process** uses it, and the file `accounts.jsonl.lock` beside it makes sure of that. Do not edit it: every line carries a checksum over all before it.
+
+The server does not start if the file is missing or does not go with the database, because going on would quietly lose what it is for. If the file is really lost, or if the message says that it does not reach back far enough, tell the server to go on with what there is. It then applies what the file has, or begins a new one:
+
+```
+docker compose run --rm --no-deps server admin journal forget
+docker compose up -d
+```
+
+If the message says that the file is **damaged** and names a line, keep a copy and go on with the intact lines before that one. In the directory of the journal:
+
+```
+cp -p accounts.jsonl accounts.jsonl.damaged
+head -n <line - 1> accounts.jsonl.damaged > accounts.jsonl
+```
+
+If the first line itself is not valid, move the file away instead. Then run the two commands above. Changes after that line are still in the database, unless you have just restored a backup.
+
+After both, and after the server ran with `JOURNAL_FILE=off`, **make a new backup of the database**. The journal lacks something now, so older backups can no longer be restored without loss.
+
 ## Restoring a backup
 
-Restore only if there is no other way, and use a recent backup. An older database brings back things that were meant to be gone:
-
-- **Devices that somebody removed**, for instance because they were stolen. They can fetch messages again until the owner changes the device list.
-- **Accounts that were deleted**, and contact tokens that were ended.
-- **Invites that were used or revoked**, and the registration mode of that time.
-- One-time keys that were used since. They are handed out a second time.
-- Accounts that were made since the backup are gone, and messages to contact tokens that were replaced since are refused.
-
-Clients remember the newest device list that they have seen and refuse an older one. So every account whose list changed since the backup shows an error, and lists also change every 30 days by themselves. An account that is **one** change behind is repaired when its app sends its current list once more. One that is further behind cannot be repaired with protocol v2 as it is: its owner has to register a new account under another name.
+Restore only if there is no other way, and use the newest backup.
 
 With Compose, and with a dump that was made by `docker compose exec -T postgres pg_dump -U quietly -Fc quietly > ../quietly.dump`:
 
@@ -72,9 +94,24 @@ docker compose run --rm migrate
 docker compose run --rm --no-deps server admin registration closed
 docker compose run --rm --no-deps server admin invite list      # revoke what you do not know
 docker compose up -d
+docker compose logs server | grep journal      # repeat until it says "applied the journal"
 ```
 
-Then tell people to look through their devices in the app, and to remove again what they had removed.
+**Keep the journal where it is.** Do not delete or replace it with a copy from the day of the backup: its newest entries are what you need. The log then says how many entries were `applied`, `known` already, and `refused`. Refused ones are listed above that line. There should be none, unless the journal had a gap. A long journal takes a while, about a minute for 50,000 entries.
+
+Some things come back or are lost even so:
+
+- **Invites that were used or revoked** since the backup, and the registration mode of that time. That is why the steps above close the registration first. Open it again when the invites are right.
+- **Messages** that waited at the time of the backup are delivered once more, which the apps notice, and those that arrived since are gone.
+- **Prekeys:** one-time prekeys that were used since the backup are handed out a second time, until the app uploads new ones. A device that was linked since the backup cannot be written to until it has been online.
+
+**Without the journal** an old backup can lock people out:
+
+- Devices that somebody removed, for instance because they were stolen, are back until the account's main phone has been online. It repairs its account by itself: it sends what the server lacks.
+- Accounts that were deleted are back, and usually nobody has a key any more to delete them.
+- **Lost for good** are accounts that were registered after the backup, and accounts that were reset after it and have no device left. Their owners have to register again under another name.
+
+Tell people to open the app on their phone, and to look through their devices.
 
 Attachment files without a row in the database are removed at the next start.
 
@@ -88,9 +125,10 @@ v1 accounts cannot be carried over, and v1 apps stop working. Everybody register
    - `SERVER_PORT=8080`, only if the server does TLS itself and there is no proxy on the same machine. The default is now `127.0.0.1:8080`.
    - `POW_DIFFICULTY` may be at most 26.
    - `ATTACHMENT_TOTAL_MB`, if 20 GB is not right for the disk.
+   - `JOURNAL_DIR`, a directory on another disk than the database, if the machine has one. It has to belong to user 10001.
    - Everything that starts with `TRUST_`, `OTP_`, `RECEIPT_` or `SPK_`, and `V1_TEST_ROUTES`, `PUSH_ALLOW_INSECURE_DEV`, `WS_ALLOWED_ORIGINS`, can go.
 3. **Stop the old version:** `docker compose down --remove-orphans`. Without `-v`, which would delete the data. The trust service and the gateway are not part of this version.
-4. **Start:** `docker compose up -d --build`. The step `migrate` brings the database to version 14. **0013 deletes the v1 tables.** The volume `quietly_attachments` is created.
+4. **Start:** `docker compose up -d --build`. The step `migrate` brings the database to version 15. **0013 deletes the v1 tables.** The volume `quietly_attachments` is created, and without `JOURNAL_DIR` also `quietly_journal`.
 5. **Proxy:** take over the new `location = /v2/wake`, `Host $http_host` and the log settings, then `nginx -t && systemctl reload nginx`.
 6. **Check:** `curl https://chat.example.org/v2/server` shows `"registration":"invite"`, and the command from the checklist connects with X25519MLKEM768.
 7. **Create the first invite:** `docker compose exec server quietly-server admin invite create`.

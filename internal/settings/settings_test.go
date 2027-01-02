@@ -9,7 +9,7 @@ func setenv(t *testing.T, env map[string]string) {
 	t.Helper()
 	base := map[string]string{
 		"SERVER_ADDR": "0.0.0.0:8080", "DATABASE_URL": "postgresql://x", "SERVER_HOSTS": "chat.example.org",
-		"ATTACHMENT_DIR": "/var/lib/quietly/attachments", "ATTACHMENT_TTL_DAYS": "", "MESSAGE_TTL_DAYS": "", "ATTACHMENT_TOTAL_MB": "",
+		"JOURNAL_FILE": "off", "ATTACHMENT_DIR": "/var/lib/quietly/attachments", "ATTACHMENT_TTL_DAYS": "", "MESSAGE_TTL_DAYS": "", "ATTACHMENT_TOTAL_MB": "",
 		"LOG_LEVEL": "", "POW_DIFFICULTY": "", "TRUSTED_PROXIES": "", "PUSH_ALLOW_INSECURE_DEV": "", "MAX_DEVICES_PER_ACCOUNT": "",
 	}
 	for k, v := range env {
@@ -49,6 +49,7 @@ func TestBadValuesStopTheStart(t *testing.T) {
 		"TRUSTED_PROXIES":         {"TRUSTED_PROXIES": "proxy"},
 		"LOG_LEVEL":               {"LOG_LEVEL": "loud"},
 		"ATTACHMENT_DIR":          {"ATTACHMENT_DIR": ""},
+		"JOURNAL_FILE":            {"JOURNAL_FILE": ""},
 		"ATTACHMENT_TTL_DAYS":     {"ATTACHMENT_TTL_DAYS": "30"},
 		"ATTACHMENT_TOTAL_MB":     {"ATTACHMENT_TOTAL_MB": "50"},
 	} {

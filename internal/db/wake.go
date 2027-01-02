@@ -103,6 +103,17 @@ func (s *Store) WakePending(ctx context.Context, k DeviceKey, now time.Time) (pe
 	return pending, seq, notFound(err)
 }
 
+// StartRound plans a wake for a device whose reminders are used up and that
+// still has contact messages waiting. It reports whether it did.
+func (s *Store) StartRound(ctx context.Context, k DeviceKey, now time.Time) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE account_devices SET wake_next = $3, wake_count = 0
+		WHERE user_id = $1 AND device_id = $2 AND wake_next IS NULL AND EXISTS (
+			SELECT 1 FROM envelopes e WHERE e.user_id = $1 AND e.device_id = $2
+			AND NOT e.intro AND NOT e.quiet AND e.not_before <= $3 AND e.expires_at > $3)`, k.UserID, k.DeviceID, now)
+	return tag.RowsAffected() == 1, err
+}
+
 // PendingPushes returns the devices with a push endpoint that have an
 // unconfirmed wake and still a reason for it. With forgotten, it leaves out
 // those for which another wake is planned.
@@ -222,9 +233,11 @@ func (s *Store) PushResult(ctx context.Context, k DeviceKey, endpoint string, ok
 
 func (k DeviceKey) String() string { return k.UserID + "." + strconv.Itoa(int(k.DeviceID)) }
 
-// PushActive reports whether a device has a subscription in use.
-func (s *Store) PushActive(ctx context.Context, k DeviceKey) (active bool, err error) {
-	err = s.pool.QueryRow(ctx, `SELECT push_active FROM account_devices WHERE user_id = $1 AND device_id = $2`,
-		k.UserID, k.DeviceID).Scan(&active)
-	return active, notFound(err)
+// DeviceState returns the id of a device's manifest, or 0 if it has none, and
+// whether it has a push subscription in use.
+func (s *Store) DeviceState(ctx context.Context, k DeviceKey) (manifestID uint32, push bool, err error) {
+	err = s.pool.QueryRow(ctx, `
+		SELECT COALESCE(manifest_id, 0), push_active FROM account_devices WHERE user_id = $1 AND device_id = $2`,
+		k.UserID, k.DeviceID).Scan(&manifestID, &push)
+	return manifestID, push, notFound(err)
 }

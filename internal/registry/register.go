@@ -10,6 +10,7 @@ import (
 	"github.com/quietly-messenger/quietly-crypto/pow"
 
 	"github.com/quietly-messenger/quietly-server/internal/db"
+	"github.com/quietly-messenger/quietly-server/internal/journal"
 	"github.com/quietly-messenger/quietly-server/internal/reqauth"
 	"github.com/quietly-messenger/quietly-server/internal/wire"
 )
@@ -64,7 +65,12 @@ func (s *Service) Create(ctx context.Context, q *reqauth.Request, in *wire.Creat
 		hash := sha256.Sum256(in.Invite)
 		invite = hash[:]
 	}
-	switch err := s.store.CreateAccount(ctx, acc, dev, invite); {
+	ch := &change{entry: &journal.Entry{
+		Type: journal.Register, UserID: acc.UserID, AIK: in.AIK,
+		List: in.List, ListSig: in.SignedList.Sig, Records: []wire.Bytes{in.Record},
+		IntroToken: in.IntroToken, IntroVer: acc.IntroTokenVer, ContactHash: in.ContactToken.Hash, ContactVer: acc.ContactTokenVer,
+	}}
+	switch err := s.done(ctx, ch, s.store.CreateAccount(ctx, acc, dev, invite, s.note(ch, nil))); {
 	case errors.Is(err, db.ErrInviteInvalid):
 		return nil, wire.Errorf(wire.CodeInviteInvalid, "the invite is not valid")
 	case errors.Is(err, db.ErrUsernameTaken):
@@ -116,6 +122,9 @@ func (s *Service) checkNewAccount(q *reqauth.Request, in *wire.CreateAccount) (*
 		return nil, nil, verifyError(err, "registration")
 	}
 	if err := s.verifyAs(q, dev); err != nil {
+		return nil, nil, err
+	}
+	if err := s.checkIssued(l); err != nil {
 		return nil, nil, err
 	}
 	row, err := s.manifestRow(m, in.SignedManifest)

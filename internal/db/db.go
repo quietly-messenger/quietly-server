@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -34,6 +35,13 @@ func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 // what it read takes a row lock first, in the order account, then device.
 func (s *Store) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
 	return pgx.BeginFunc(ctx, s.pool, fn)
+}
+
+// IsBadValue reports whether the database refused a value because it is out of
+// range, or because another row has it already.
+func IsBadValue(err error) bool {
+	var e *pgconn.PgError
+	return errors.As(err, &e) && (strings.HasPrefix(e.Code, "22") || e.Code == "23505")
 }
 
 // violated reports whether err is a unique violation of the named constraint.
@@ -67,6 +75,7 @@ const (
 	settingMode      = "registration_mode"
 	settingPowSecret = "pow_secret"
 	settingPushKey   = "push_key"
+	settingJournal   = "journal_position"
 )
 
 func (s *Store) setting(ctx context.Context, name string) ([]byte, error) {
@@ -75,8 +84,13 @@ func (s *Store) setting(ctx context.Context, name string) ([]byte, error) {
 	return v, notFound(err)
 }
 
-func (s *Store) putSetting(ctx context.Context, name string, value []byte) error {
-	_, err := s.pool.Exec(ctx, `
+// execer is a pool or a transaction.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+func putSetting(ctx context.Context, to execer, name string, value []byte) error {
+	_, err := to.Exec(ctx, `
 		INSERT INTO server_settings (name, value) VALUES ($1, $2)
 		ON CONFLICT (name) DO UPDATE SET value = excluded.value`, name, value)
 	return err
@@ -105,7 +119,7 @@ func (s *Store) RegistrationMode(ctx context.Context) (string, error) {
 // SetRegistrationMode stores the mode. Running servers see it with their next
 // request.
 func (s *Store) SetRegistrationMode(ctx context.Context, mode string) error {
-	return s.putSetting(ctx, settingMode, []byte(mode))
+	return putSetting(ctx, s.pool, settingMode, []byte(mode))
 }
 
 // PowSecret returns the secret behind proof-of-work challenges, storing

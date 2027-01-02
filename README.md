@@ -76,7 +76,7 @@ cd quietly-server
 cp .env.example .env
 ```
 
-In `.env`, set `SERVER_ADDR=127.0.0.1:8080`, a writable `ATTACHMENT_DIR`, and a database on this machine:
+In `.env`, set `SERVER_ADDR=127.0.0.1:8080`, a writable `ATTACHMENT_DIR`, a `JOURNAL_FILE` in a writable directory (or `off`), and a database on this machine:
 
 ```
 DATABASE_URL=postgresql://quietly:quietly@localhost:5432/quietly?sslmode=disable
@@ -170,6 +170,8 @@ The server is configured entirely through environment variables. See `.env.examp
 | `SERVER_ADDR` | listen address, `HOST:PORT` | — |
 | `SERVER_HOSTS` | names clients use for this server, comma-separated; part of every request signature | — |
 | `ATTACHMENT_DIR` | directory for encrypted attachments; one server process per directory | — |
+| `JOURNAL_FILE` | file for accepted changes of accounts, applied after a restored backup; best on another disk than the database; `off` for none | — |
+| `JOURNAL_KEEP_DAYS` | how long its entries are kept; longer than the age of any backup in use | `90` |
 | `ATTACHMENT_TOTAL_MB` | room for all attachments together; above it uploads get `storage_full` | `20480` |
 | `ATTACHMENT_TTL_DAYS` | how long an attachment is kept; longer than `MESSAGE_TTL_DAYS` | `45` |
 | `DATABASE_URL` | Postgres connection string | — |

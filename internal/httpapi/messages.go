@@ -59,6 +59,7 @@ func (a *API) fetchMessages(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
+	defer c.Release()
 	limit := 0
 	if v := r.URL.Query().Get("limit"); v != "" {
 		if limit, err = strconv.Atoi(v); err != nil || limit < 1 {
@@ -71,6 +72,7 @@ func (a *API) fetchMessages(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
+	c.Release()
 	a.answer(w, r, http.StatusOK, out)
 }
 
@@ -80,8 +82,15 @@ func (a *API) websocket(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
-	a.hub.Serve(w, r, c.UserID, c.DeviceID, func(ctx context.Context) bool {
-		return a.registry.Listed(ctx, c.UserID, c.DeviceID)
+	c.Release() // the handshake can take long
+	a.hub.Serve(w, r, c.UserID, c.DeviceID, func(ctx context.Context, register func()) bool {
+		defer a.auth.Shared(c.UserID)()
+		if !a.registry.Listed(ctx, c) {
+			return false
+		}
+		register()
+		// Whoever removes the device now finds the connection.
+		return a.registry.Listed(ctx, c)
 	})
 }
 
@@ -91,6 +100,7 @@ func (a *API) putPush(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
+	defer c.Release()
 	var in wire.PutPush
 	if err := decode(q.Body(), &in); err != nil {
 		a.fail(w, r, err)
