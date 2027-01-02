@@ -83,12 +83,28 @@ func TestReturn(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	k := Charge{Key: "k", Limit: 10}
 	c.Take(now, 10, k)
-	c.Return(now, 4, k)
+	c.Return(now, now, 4, k)
 	if !c.Take(now, 4, k) || c.Take(now, 1, k) {
 		t.Error("wrong amount given back")
 	}
-	c.Return(now.Add(61*time.Second), 10, k) // the window has changed meanwhile
-	if len(c.cur) != 0 {
-		t.Errorf("left: %v", c.cur)
+	// Into the window that it was taken from.
+	later := now.Add(61 * time.Second)
+	c.Take(later, 1, k)
+	c.Return(later, now, 10, k)
+	if c.cur["k"] != 1 || c.prev["k"] != 0 {
+		t.Errorf("left: %v before that %v", c.cur, c.prev)
+	}
+}
+
+// A request that read its clock before midnight and is counted after it does
+// not bring the last day back, which would make new keys for everybody.
+func TestLateRequestAtMidnight(t *testing.T) {
+	var a Addresses
+	before, after := time.Date(2027, 1, 1, 23, 59, 59, 0, time.UTC), time.Date(2027, 1, 2, 0, 0, 1, 0, time.UTC)
+	a.Key(before, "bob", "x")
+	key := a.Key(after, "bob", "x")
+	a.Key(before, "bob", "x")
+	if a.Key(after, "bob", "x") != key {
+		t.Error("the key changed again")
 	}
 }

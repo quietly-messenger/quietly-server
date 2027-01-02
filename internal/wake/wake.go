@@ -4,7 +4,8 @@
 // The row of the device decides when it is woken: a first wake for a message,
 // then only reminders until everything was acknowledged. Storing a message
 // writes there when a wake is due at the latest, so neither a restart nor a
-// full queue in here loses one. What this package holds in memory only makes
+// full queue in here loses one. Until a push has gone out, the row says that
+// too. What this package holds in memory only makes
 // it faster.
 package wake
 
@@ -39,12 +40,16 @@ const (
 
 	queueSize    = 4096
 	workers      = 4
-	pushTimeout  = 5 * time.Second
+	pushTimeout  = 10 * time.Second
 	storeTimeout = 10 * time.Second
 
-	// pushesPerHour bounds what one device can make the server send. Above it
-	// the reminders remain.
+	// pushesPerHour bounds what one device can make the server send, and
+	// accountPushes what all devices of an account can. An account can replace
+	// its devices as often as it wants.
 	pushesPerHour = 60
+	accountPushes = 200
+	// again is when a wake that could not be sent is planned once more.
+	again = time.Hour
 
 	// dropAfter is how many pushes in a row may fail before the endpoint is
 	// forgotten and the app has to register one again.
@@ -52,6 +57,11 @@ const (
 	// activationsPerHour bounds the requests that a device can make the server
 	// send to an address of its choice.
 	activationsPerHour = 10
+	accountActivations = 20
+	// activationsAtOnce is for all accounts together, and each has one at a
+	// time. They go to addresses that nobody has vouched for yet, so they must
+	// not take the places of wakes.
+	activationsAtOnce = 8
 )
 
 // reminders are the times between the first wake and the reminders: 15 minutes,
@@ -76,7 +86,8 @@ type Service struct {
 	scanEvery time.Duration
 	sockets   *sockets
 	jobs      chan job
-	pushes    *dispatcher
+	pushes    *dispatcher    // wakes, by provider
+	trials    *dispatcher    // activations, by account
 	pushed    *quota.Counter // pushes per device
 	starts    *quota.Counter // activations per device
 	now       func() time.Time
@@ -100,7 +111,7 @@ type Options struct {
 func New(store *db.Store, sender *webpush.Sender, opts Options) *Service {
 	s := &Service{
 		store: store, sender: sender, insecure: opts.AllowInsecureDev, scanEvery: opts.Scan,
-		jobs: make(chan job, queueSize), pushes: newDispatcher(),
+		jobs: make(chan job, queueSize), pushes: newDispatcher(4, 64), trials: newDispatcher(1, activationsAtOnce),
 		pushed: quota.NewCounter(time.Hour),
 		starts: quota.NewCounter(time.Hour), now: time.Now,
 	}
@@ -130,6 +141,8 @@ func (s *Service) Run(ctx context.Context) {
 		wg.Go(func() { work(ctx, s.jobs, s.handle) })
 	}
 	wg.Go(func() { s.pushes.run(ctx) })
+	wg.Go(func() { s.trials.run(ctx) })
+	s.resume(ctx)
 	t := time.NewTicker(s.scanEvery)
 	defer t.Stop()
 	for {
@@ -210,6 +223,13 @@ func advance(w *db.WakeState, now time.Time, arrived bool) bool {
 		case w.Intro.Now:
 			fire = true
 			w.IntroNext, w.IntroLast = nil, &now
+			if w.Intro.Held != nil {
+				next := now.Add(IntroPause)
+				if t := later(w.Intro.Held); t.After(next) {
+					next = *t
+				}
+				w.IntroNext = &next
+			}
 		case w.Intro.Held != nil:
 			w.IntroNext = later(w.Intro.Held)
 		default:
@@ -227,28 +247,69 @@ func later(held *time.Time) *time.Time {
 	return &t
 }
 
-// wakeByPush sends a wake to the device's push endpoint, if it has one in use.
-// Otherwise the wake socket gets it when it comes back.
-func (s *Service) wakeByPush(ctx context.Context, k db.DeviceKey, try int) {
-	sub, err := s.store.PushSubscription(ctx, k)
+// resume sends the wakes that were decided and not sent when the server was
+// stopped.
+func (s *Service) resume(ctx context.Context) {
+	waiting, err := s.store.PendingPushes(ctx, s.now())
 	if err != nil {
-		if !errors.Is(err, db.ErrNotFound) && ctx.Err() == nil {
-			slog.Warn("read a push subscription", "error", err)
+		if ctx.Err() == nil {
+			slog.Warn("look for wakes that were not sent", "error", err)
 		}
 		return
 	}
-	if !sub.Active || !s.pushed.Take(s.now(), 1, quota.Charge{Key: k.String(), Limit: pushesPerHour}) {
+	for _, k := range waiting {
+		s.wakeByPush(ctx, k, 0)
+	}
+}
+
+// wakeByPush sends a wake to the device's push endpoint, if it has one in use.
+// Otherwise the wake socket gets it when it comes back.
+func (s *Service) wakeByPush(ctx context.Context, k db.DeviceKey, try int) {
+	sub, err := s.subscription(ctx, k)
+	if sub == nil || err != nil {
 		return
 	}
-	target := &webpush.Target{Endpoint: sub.Endpoint, P256DH: sub.P256DH, Auth: sub.Auth}
-	s.pushes.submit(target.Host(), k.String(), func(ctx context.Context) { s.push(ctx, k, target, try) })
+	if !s.pushed.Take(s.now(), 1, quota.Charge{Key: k.String(), Limit: pushesPerHour}, quota.Charge{Key: k.UserID, Limit: accountPushes}) {
+		s.wakeAgain(ctx, k)
+		return
+	}
+	s.pushes.submit(sub.Host(), k.String(), func(ctx context.Context) { s.push(ctx, k, try) })
+}
+
+// subscription returns the push endpoint that a device uses, or nil.
+func (s *Service) subscription(ctx context.Context, k db.DeviceKey) (*webpush.Target, error) {
+	sub, err := s.store.PushSubscription(ctx, k)
+	if errors.Is(err, db.ErrNotFound) || err == nil && !sub.Active {
+		return nil, nil
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("read a push subscription", "error", err)
+		}
+		return nil, err
+	}
+	return &webpush.Target{Endpoint: sub.Endpoint, P256DH: sub.P256DH, Auth: sub.Auth}, nil
+}
+
+// wakeAgain plans a wake that could not be sent once more, if no reminder is
+// coming anyway.
+func (s *Service) wakeAgain(ctx context.Context, k db.DeviceKey) {
+	now := s.now()
+	if err := s.store.WakeAgain(ctx, k, now, now.Add(again)); err != nil && ctx.Err() == nil {
+		slog.Warn("plan a wake again", "error", err)
+	}
 }
 
 // push sends one wake and looks after the endpoint.
-func (s *Service) push(ctx context.Context, k db.DeviceKey, t *webpush.Target, try int) {
-	err := s.send(ctx, t, wakeBody)
+func (s *Service) push(ctx context.Context, k db.DeviceKey, try int) {
+	// Read again: the device may have another endpoint by now, or be gone.
+	t, err := s.subscription(ctx, k)
+	if t == nil || err != nil {
+		return
+	}
+	err = s.send(ctx, t, wakeBody)
 	if ctx.Err() != nil {
-		return // the server stops
+		return // the server stops, and resumes this when it starts
 	}
 	drop := dropAfter
 	if errors.Is(err, webpush.ErrGone) {
@@ -265,13 +326,16 @@ func (s *Service) push(ctx context.Context, k db.DeviceKey, t *webpush.Target, t
 		if dbErr := s.store.WakeConfirmed(ctx, k); dbErr != nil {
 			slog.Warn("note the result of a push", "error", dbErr)
 		}
-	case drop > 1 && try < len(retries):
+	case drop == 1: // the phone goes back to its wake socket
+	case try < len(retries):
 		time.AfterFunc(retries[try], func() {
 			// The phone may have caught up in the meantime.
 			if pending, err := s.store.WakePending(ctx, k, s.now()); err == nil && pending {
 				s.wakeByPush(ctx, k, try+1)
 			}
 		})
+	default:
+		s.wakeAgain(ctx, k)
 	}
 }
 
@@ -282,17 +346,31 @@ func (s *Service) send(ctx context.Context, t *webpush.Target, body []byte) erro
 }
 
 // activate sends the one-time value that proves that an endpoint reaches the
-// app.
-func (s *Service) activate(k db.DeviceKey, t *webpush.Target, body []byte, try int) {
-	s.pushes.submit(t.Host(), "activate "+k.String(), func(ctx context.Context) {
-		if err := s.send(ctx, t, body); err != nil && ctx.Err() == nil {
+// app, as long as it is the last one that the device asked for.
+func (s *Service) activate(k db.DeviceKey, t *webpush.Target, value []byte, try int) {
+	hash := sha256.Sum256(value)
+	s.trials.submit(k.UserID, k.String(), func(ctx context.Context) {
+		if !s.awaits(ctx, k, hash[:]) {
+			return
+		}
+		if err := s.send(ctx, t, mustJSON(message{Type: "activate", Value: value})); err != nil && ctx.Err() == nil {
 			slog.Debug("push activation failed", "error", err)
-			// Another value may have been sent since, and this one is of no use.
-			if cur, err := s.store.PushSubscription(ctx, k); err == nil && !cur.Active && cur.Endpoint == t.Endpoint && try < len(retries) {
-				time.AfterFunc(retries[try], func() { s.activate(k, t, body, try+1) })
+			if try < len(retries) {
+				time.AfterFunc(retries[try], func() {
+					// Not to push aside a newer value that waits for its turn.
+					if s.awaits(ctx, k, hash[:]) {
+						s.activate(k, t, value, try+1)
+					}
+				})
 			}
 		}
 	})
+}
+
+// awaits reports whether a device's subscription waits for this value.
+func (s *Service) awaits(ctx context.Context, k db.DeviceKey, hash []byte) bool {
+	cur, err := s.store.PushSubscription(ctx, k)
+	return err == nil && !cur.Active && subtle.ConstantTimeCompare(cur.Challenge, hash) == 1
 }
 
 var wakeBody = mustJSON(message{Type: "wake"})
@@ -360,7 +438,7 @@ func (s *Service) PutPush(ctx context.Context, k db.DeviceKey, in *wire.PutPush)
 	} else if len(in.Activation) > 0 {
 		return false, wire.Errorf(wire.CodeConflict, "this activation value belongs to another subscription")
 	}
-	if !s.starts.Take(s.now(), 1, quota.Charge{Key: k.String(), Limit: activationsPerHour}) {
+	if !s.starts.Take(s.now(), 1, quota.Charge{Key: k.String(), Limit: activationsPerHour}, quota.Charge{Key: k.UserID, Limit: accountActivations}) {
 		return false, wire.RateLimited(time.Hour/activationsPerHour, "too many push registrations")
 	}
 	value := make([]byte, tokenSize)
@@ -370,7 +448,7 @@ func (s *Service) PutPush(ctx context.Context, k db.DeviceKey, in *wire.PutPush)
 	if err != nil {
 		return false, err
 	}
-	s.activate(k, t, mustJSON(message{Type: "activate", Value: value}), 0)
+	s.activate(k, t, value, 0)
 	return false, nil
 }
 

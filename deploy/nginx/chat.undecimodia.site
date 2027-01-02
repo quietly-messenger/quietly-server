@@ -17,8 +17,10 @@ server {
     listen [::]:80;
     server_name chat.undecimodia.site;
 
-    # Who looked up whom and when is what the protocol tries not to collect.
+    # Who looked up whom and when is what the protocol tries not to collect. The
+    # error log would have it too, for every request that fails.
     access_log off;
+    error_log /var/log/nginx/error.log crit;
     return 301 https://$host$request_uri;
 }
 
@@ -27,8 +29,10 @@ server {
     listen [::]:443 ssl;
     server_name chat.undecimodia.site;
 
-    # Who looked up whom and when is what the protocol tries not to collect.
+    # Who looked up whom and when is what the protocol tries not to collect. The
+    # error log would have it too, for every request that fails.
     access_log off;
+    error_log /var/log/nginx/error.log crit;
 
     ssl_certificate     /etc/letsencrypt/live/chat.undecimodia.site/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/chat.undecimodia.site/privkey.pem;

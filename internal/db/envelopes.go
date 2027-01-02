@@ -99,8 +99,8 @@ func (s *Store) Enqueue(ctx context.Context, e *Envelope, limit int, w Wake, has
 		var n, loud int
 		if err := tx.QueryRow(ctx, `
 			SELECT count(*), count(*) FILTER (WHERE NOT quiet) FROM envelopes
-			WHERE user_id = $1 AND device_id = $2 AND intro = $3 AND expires_at > $4`,
-			e.UserID, e.DeviceID, e.Intro, e.ServerTS).Scan(&n, &loud); err != nil {
+			WHERE user_id = $1 AND device_id = $2 AND intro = $3 AND expires_at > clock_timestamp()`,
+			e.UserID, e.DeviceID, e.Intro).Scan(&n, &loud); err != nil {
 			return err
 		}
 		if n >= limit {

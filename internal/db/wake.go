@@ -102,6 +102,33 @@ func (s *Store) WakePending(ctx context.Context, k DeviceKey, now time.Time) (pe
 	return pending, notFound(err)
 }
 
+// PendingPushes returns the devices with a push endpoint that have an
+// unconfirmed wake and still a reason for it.
+func (s *Store) PendingPushes(ctx context.Context, now time.Time) ([]DeviceKey, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT user_id::text, device_id FROM account_devices d
+		WHERE wake_pending AND push_active AND EXISTS (
+			SELECT 1 FROM envelopes e WHERE e.user_id = d.user_id AND e.device_id = d.device_id
+			AND NOT e.quiet AND e.not_before <= $1 AND e.expires_at > $1)`, now)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[DeviceKey])
+}
+
+// WakeAgain plans another wake at the given time for a device whose last one
+// was not confirmed, for each kind of message that waits and has none planned.
+func (s *Store) WakeAgain(ctx context.Context, k DeviceKey, now, at time.Time) error {
+	const waits = `EXISTS (SELECT 1 FROM envelopes e WHERE e.user_id = $1 AND e.device_id = $2
+		AND NOT e.quiet AND e.expires_at > $3 AND `
+	_, err := s.pool.Exec(ctx, `
+		UPDATE account_devices SET
+			wake_next = CASE WHEN wake_next IS NULL AND `+waits+`NOT e.intro) THEN $4 ELSE wake_next END,
+			intro_wake_next = CASE WHEN intro_wake_next IS NULL AND `+waits+`e.intro) THEN $4 ELSE intro_wake_next END
+		WHERE user_id = $1 AND device_id = $2 AND wake_pending`, k.UserID, k.DeviceID, now, at)
+	return err
+}
+
 // WakeConfirmed notes that the last wake arrived.
 func (s *Store) WakeConfirmed(ctx context.Context, k DeviceKey) error {
 	_, err := s.pool.Exec(ctx, `

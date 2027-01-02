@@ -9,8 +9,10 @@ import (
 	"time"
 )
 
+const perHost, atOnce = 4, 64
+
 func startDispatcher(t *testing.T) (d *dispatcher, stop func()) {
-	d = newDispatcher()
+	d = newDispatcher(perHost, atOnce)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { d.run(ctx); close(done) }()

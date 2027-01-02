@@ -391,9 +391,9 @@ func (s *Store) PutContactToken(ctx context.Context, k DeviceKey, hash []byte, v
 }
 
 // DeleteAccount removes an account and everything that belongs to it, reserves
-// its id for good and its username until holdUntil. It returns the devices that
+// its id for good and its username until holdUntil. by is the device that asks. It returns the devices that
 // the account had.
-func (s *Store) DeleteAccount(ctx context.Context, userID string, expectAIK []byte, statementTS int64, statement []byte, holdUntil time.Time) (devices []uint16, err error) {
+func (s *Store) DeleteAccount(ctx context.Context, userID string, by uint16, expectAIK []byte, statementTS int64, statement []byte, holdUntil time.Time) (devices []uint16, err error) {
 	err = s.inTx(ctx, func(tx pgx.Tx) error {
 		var aik []byte
 		var username string
@@ -403,6 +403,9 @@ func (s *Store) DeleteAccount(ctx context.Context, userID string, expectAIK []by
 		}
 		if !bytes.Equal(aik, expectAIK) {
 			return ErrConflict
+		}
+		if err := stillListed(ctx, tx, DeviceKey{UserID: userID, DeviceID: by}); err != nil {
+			return err
 		}
 		rows, err := tx.Query(ctx, `SELECT device_id FROM account_devices WHERE user_id = $1`, userID)
 		if err != nil {
@@ -452,6 +455,12 @@ func (s *Store) Deletion(ctx context.Context, userID string) (*Deletion, error) 
 	}
 	d.Resets, err = resets(ctx, s.pool, userID)
 	return &d, err
+}
+
+// Deleted reports whether there was an account with this id that was deleted.
+func (s *Store) Deleted(ctx context.Context, userID string) (gone bool, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM deleted_accounts WHERE user_id = $1)`, userID).Scan(&gone)
+	return gone, err
 }
 
 // resets returns the chain of account keys in order.

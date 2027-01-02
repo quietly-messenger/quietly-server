@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -64,7 +65,14 @@ func command(ctx context.Context, args []string) error {
 }
 
 func connect(ctx context.Context, url string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("database: %w", err)
+	}
+	// The default is four on a small machine. Waiting requests would block each
+	// other soon. pool_max_conns in the URL still wins if it is higher.
+	cfg.MaxConns = max(cfg.MaxConns, 16)
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("database: %w", err)
 	}
@@ -96,8 +104,12 @@ func serve(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("tls: %w", err)
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { srv.Run(ctx) })
+	defer wg.Wait() // before the pool closes
+	defer cancel()
 	defer srv.Close()
-	go srv.Run(ctx)
 	return listen(ctx, cfg.Addr, srv, tlsCfg)
 }
 

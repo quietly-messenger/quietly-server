@@ -5,20 +5,17 @@ import (
 	"sync"
 )
 
-const (
-	// perHost is how many requests to one push provider run at a time, and
-	// atOnce how many altogether. A provider that answers slowly holds up only
-	// its own pushes.
-	perHost = 4
-	atOnce  = 64
-	// maxWaiting bounds the devices that wait for their turn. Above it a push is
-	// dropped, and the next reminder replaces it.
-	maxWaiting = 50_000
-)
+// maxWaiting bounds the devices that wait for their turn. Above it a job is
+// dropped.
+const maxWaiting = 50_000
 
-// dispatcher sends pushes, fairly between providers. Of each key only the last
-// job that has not started is kept: two wakes in a row say no more than one.
+// dispatcher sends requests, fairly between hosts: perHost is how many run at a
+// time for one of them, and atOnce how many altogether. A provider that answers
+// slowly holds up only its own. Of each key only the last job that has not
+// started is kept: two wakes in a row say no more than one.
 type dispatcher struct {
+	perHost, atOnce int
+
 	mu      sync.Mutex
 	hosts   map[string]*host
 	ready   []*host // hosts that wait for a free place, in order
@@ -36,7 +33,9 @@ type host struct {
 	ready   bool // in dispatcher.ready
 }
 
-func newDispatcher() *dispatcher { return &dispatcher{hosts: map[string]*host{}} }
+func newDispatcher(perHost, atOnce int) *dispatcher {
+	return &dispatcher{perHost: perHost, atOnce: atOnce, hosts: map[string]*host{}}
+}
 
 // run lets jobs start until ctx ends, and waits for those that did.
 func (d *dispatcher) run(ctx context.Context) {
@@ -75,7 +74,7 @@ func (d *dispatcher) submit(name, key string, job func(context.Context)) {
 
 // offer puts a host in line if it has something to send and may send it.
 func (d *dispatcher) offer(h *host) {
-	if !h.ready && len(h.queue) > 0 && h.running < perHost {
+	if !h.ready && len(h.queue) > 0 && h.running < d.perHost {
 		h.ready = true
 		d.ready = append(d.ready, h)
 	}
@@ -89,7 +88,7 @@ func (d *dispatcher) forget(h *host) {
 
 // start runs jobs while there is room, one per host in turn.
 func (d *dispatcher) start() {
-	for d.ctx != nil && d.running < atOnce && len(d.ready) > 0 {
+	for d.ctx != nil && d.running < d.atOnce && len(d.ready) > 0 {
 		h := d.ready[0]
 		d.ready = d.ready[1:]
 		h.ready = false

@@ -80,3 +80,14 @@ func TestPauseForStrangers(t *testing.T) {
 		t.Errorf("state %+v", w)
 	}
 }
+
+// If one stranger's message wakes the device while another is held back, the
+// second gets its turn at the end of the hour.
+func TestHeldBehindAnother(t *testing.T) {
+	now := time.Now()
+	held := now.Add(5 * time.Second)
+	w := &db.WakeState{IntroNext: &now, Intro: db.Waiting{Now: true, Held: &held}}
+	if !advance(w, now, false) || w.IntroNext == nil || !w.IntroNext.Equal(now.Add(IntroPause)) {
+		t.Errorf("state %+v", w)
+	}
+}

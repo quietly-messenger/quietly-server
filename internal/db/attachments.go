@@ -29,9 +29,9 @@ type Attachment struct {
 const alive = `(CASE WHEN complete THEN expires_at ELSE upload_until END) > `
 
 // CreateAttachment stores a new object if its recipient has fewer than
-// maxOpen unfinished ones and maxLive allows for its size. An upload that has no
-// part yet and ends before emptyUntil does not count any more.
-func (s *Store) CreateAttachment(ctx context.Context, a *Attachment, now, uploadUntil, emptyUntil, expires time.Time, maxOpen int, maxLive int64) error {
+// maxOpen unfinished ones and maxLive allows for its size. An unfinished
+// one counts only if a part came after activeSince.
+func (s *Store) CreateAttachment(ctx context.Context, a *Attachment, now, uploadUntil, activeSince, expires time.Time, maxOpen int, maxLive int64) error {
 	return s.inTx(ctx, func(tx pgx.Tx) error {
 		// Uploads for one recipient are admitted one after the other.
 		var id string
@@ -42,16 +42,16 @@ func (s *Store) CreateAttachment(ctx context.Context, a *Attachment, now, upload
 		var open int
 		var live int64
 		if err := tx.QueryRow(ctx, `
-			SELECT count(*) FILTER (WHERE NOT complete AND (stored > 0 OR upload_until >= $3)), COALESCE(sum(stored), 0)
-			FROM attachments WHERE user_id = $1 AND `+alive+`$2`, a.UserID, now, emptyUntil).Scan(&open, &live); err != nil {
+			SELECT count(*) FILTER (WHERE NOT complete AND touched_at > $3), COALESCE(sum(stored), 0)
+			FROM attachments WHERE user_id = $1 AND `+alive+`$2`, a.UserID, now, activeSince).Scan(&open, &live); err != nil {
 			return err
 		}
 		if open >= maxOpen || live+a.Size > maxLive {
 			return ErrQuota
 		}
 		_, err := tx.Exec(ctx, `
-			INSERT INTO attachments (id_hash, user_id, size, write_hash, upload_until, expires_at)
-			VALUES ($1,$2,$3,$4,$5,$6)`, a.IDHash, a.UserID, a.Size, a.WriteHash, uploadUntil, expires)
+			INSERT INTO attachments (id_hash, user_id, size, write_hash, upload_until, expires_at, touched_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)`, a.IDHash, a.UserID, a.Size, a.WriteHash, uploadUntil, expires, now)
 		return err
 	})
 }
@@ -84,16 +84,10 @@ func (s *Store) AttachmentParts(ctx context.Context, idHash []byte) ([]int, erro
 
 // StorePart records a part of n bytes. place moves the finished file to where
 // it belongs; it runs under a lock on the object, so that a part never changes
-// an object that is complete. It returns how many bytes are stored in addition.
+// an object that is complete. Parts for one recipient have to come one after
+// the other, or together they may exceed maxLive. It returns how many bytes are stored in addition.
 func (s *Store) StorePart(ctx context.Context, idHash []byte, part int, n, maxLive int64, now time.Time, place func() error) (added int64, err error) {
 	err = s.inTx(ctx, func(tx pgx.Tx) error {
-		// Parts for one recipient are counted one after the other. This lock has
-		// nothing to do with the rows, so nobody can wait for it in a circle.
-		if _, err := tx.Exec(ctx, `
-			SELECT pg_advisory_xact_lock(hashtextextended('attachments ' || user_id::text, 0))
-			FROM attachments WHERE id_hash = $1`, idHash); err != nil {
-			return err
-		}
 		a, err := scanAttachment(tx.QueryRow(ctx, `
 			SELECT `+attachmentColumns+` FROM attachments
 			WHERE id_hash = $1 AND `+alive+`$2 FOR UPDATE`, idHash, now))
@@ -118,10 +112,11 @@ func (s *Store) StorePart(ctx context.Context, idHash []byte, part int, n, maxLi
 			if live+n > maxLive {
 				return ErrQuota
 			}
-			if _, err := tx.Exec(ctx, `UPDATE attachments SET stored = stored + $2 WHERE id_hash = $1`, idHash, n); err != nil {
-				return err
-			}
 			added = n
+		}
+		if _, err := tx.Exec(ctx, `UPDATE attachments SET stored = stored + $2, touched_at = $3 WHERE id_hash = $1`,
+			idHash, added, now); err != nil {
+			return err
 		}
 		return place()
 	})

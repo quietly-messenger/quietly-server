@@ -29,6 +29,7 @@ type Caller struct {
 // Devices is the lookup that authentication needs.
 type Devices interface {
 	DeviceForAuth(ctx context.Context, userID string, deviceID uint16) (d *db.AuthDevice, removed bool, err error)
+	Deleted(ctx context.Context, userID string) (bool, error)
 	Deletion(ctx context.Context, userID string) (*db.Deletion, error)
 }
 
@@ -212,22 +213,34 @@ func (a *Auth) lookup(ctx context.Context, q *Request) (*db.AuthDevice, error) {
 	// The account may have been deleted. Its other devices get the signed
 	// statement along, because they do not take this server's word for it
 	// (§3.7).
-	gone, err := a.devices.Deletion(ctx, q.UserID)
-	if err == nil {
-		e := wire.Errorf(wire.CodeDeviceRevoked, "account deleted")
-		e.Deleted = &wire.AccountDeleted{
-			DeleteStatement: wire.DeleteStatement{TimestampMs: uint64(gone.TS), Sig: gone.Statement},
-			Resets:          []wire.ResetStatement{},
-		}
-		for _, r := range gone.Resets {
-			e.Deleted.Resets = append(e.Deleted.Resets, wire.ResetStatement{Statement: r.Statement, Sig: r.Sig})
-		}
-		return nil, e
-	}
-	if !db.IsMissing(err) {
+	gone, err := a.devices.Deleted(ctx, q.UserID)
+	if err != nil {
 		return nil, err
 	}
+	if gone {
+		e := wire.Errorf(wire.CodeDeviceRevoked, "account deleted")
+		e.DeletedUser = q.UserID
+		return nil, e
+	}
 	return nil, wire.Errorf(wire.CodeDeviceUnknown, "device unknown")
+}
+
+// Deletion returns what the other devices of a deleted account need to believe
+// it. It can take megabytes, and nobody has proved anything at this point, so
+// the caller has to meter it.
+func (a *Auth) Deletion(ctx context.Context, userID string) (*wire.AccountDeleted, error) {
+	gone, err := a.devices.Deletion(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	out := &wire.AccountDeleted{
+		DeleteStatement: wire.DeleteStatement{TimestampMs: uint64(gone.TS), Sig: gone.Statement},
+		Resets:          []wire.ResetStatement{},
+	}
+	for _, r := range gone.Resets {
+		out.Resets = append(out.Resets, wire.ResetStatement{Statement: r.Statement, Sig: r.Sig})
+	}
+	return out, nil
 }
 
 var errDevice = errors.New("malformed device")

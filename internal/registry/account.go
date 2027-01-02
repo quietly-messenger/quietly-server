@@ -191,15 +191,24 @@ func (s *Service) Reset(ctx context.Context, q *reqauth.Request, in *wire.Reset)
 	if _, err := s.signer(q, in.Record); err != nil {
 		return nil, err
 	}
-	cur, err := s.load(ctx, q.UserID)
-	if err != nil {
-		return nil, err
-	}
-	// Its signature is checked before the history is read, which can be long.
 	reset := &account.SignedReset{Statement: in.Reset.Statement, Signature: in.Reset.Sig}
 	st, err := reset.Verify()
 	if err != nil {
 		return nil, verifyError(err, "reset statement")
+	}
+	out, err := s.tryReset(ctx, q, in, reset, st)
+	if wire.CodeOf(err) == wire.CodeListConflict {
+		// Perhaps the same request was running at the same time and won. Then
+		// this one is its repeat.
+		out, err = s.tryReset(ctx, q, in, reset, st)
+	}
+	return out, err
+}
+
+func (s *Service) tryReset(ctx context.Context, q *reqauth.Request, in *wire.Reset, reset *account.SignedReset, st *account.Reset) (*wire.ResetDone, error) {
+	cur, err := s.load(ctx, q.UserID)
+	if err != nil {
+		return nil, err
 	}
 	if bytes.Equal(st.NewKey, cur.AIK) && bytes.Equal(in.List, cur.List.Raw) && cur.hasRecord(q.DeviceID, in.Record) {
 		// A repeat after a lost response.
@@ -208,28 +217,37 @@ func (s *Service) Reset(ctx context.Context, q *reqauth.Request, in *wire.Reset)
 	if !bytes.Equal(st.OldKey, cur.AIK) {
 		return nil, wire.Errorf(wire.CodeListConflict, "the account has another key by now")
 	}
+	// First what is cheap: the history can be long, and VerifyReset checks all
+	// of it.
+	_, added, err := account.VerifyNextList(st.NewKey, cur.list, in.List, in.SignedList.Sig, [][]byte{in.Record})
+	if err != nil {
+		return nil, verifyError(err, "reset")
+	}
+	if len(added) != 1 {
+		return nil, invalid("a reset adds one device")
+	}
+	m, err := s.checkManifest(added[0], in.SignedManifest)
+	if err != nil {
+		return nil, err
+	}
 	history, err := s.store.ResetHistory(ctx, cur.UserID)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkChain(history, st.NewKey); err != nil {
+	if err := checkChain(history, cur.AIK, st.NewKey); err != nil {
 		return nil, err
 	}
 	chain := make([]account.SignedReset, len(history))
 	for i, r := range history {
 		chain[i] = account.SignedReset{Statement: r.Statement, Signature: r.Sig}
 	}
-	next, added, err := account.VerifyReset(chain, cur.AIK, st.NewKey, cur.list, reset, in.List, in.SignedList.Sig, in.Record)
+	next, dev, err := account.VerifyReset(chain, cur.AIK, st.NewKey, cur.list, reset, in.List, in.SignedList.Sig, in.Record)
 	if err != nil {
 		return nil, verifyError(err, "reset")
 	}
-	m, err := s.checkManifest(added, in.SignedManifest)
-	if err != nil {
-		return nil, err
-	}
 	change := &db.ListChange{
 		List: listRow(in.SignedList, next),
-		Add:  []db.NewDevice{{Device: db.Device{ID: added.DeviceID, Record: in.Record}, Manifest: m}},
+		Add:  []db.NewDevice{{Device: db.Device{ID: dev.DeviceID, Record: in.Record}, Manifest: m}},
 		NewIdentity: &db.NewIdentity{
 			AIK: st.NewKey, Reset: db.Reset{Statement: in.Reset.Statement, Sig: in.Reset.Sig},
 			IntroToken: in.IntroToken, ContactHash: in.ContactToken.Hash,
@@ -252,8 +270,18 @@ func (s *Service) signer(q *reqauth.Request, record []byte) (*account.Device, er
 }
 
 // checkChain keeps the chain of account keys one that clients follow: it has a
-// limited length, and no key comes twice.
-func checkChain(resets []db.Reset, next []byte) error {
+// limited length, and no key comes twice. cur is the key that the account had a
+// moment ago.
+func checkChain(resets []db.Reset, cur, next []byte) error {
+	if n := len(resets); n > 0 {
+		last, err := account.ParseReset(resets[n-1].Statement)
+		if err != nil {
+			return fmt.Errorf("stored reset statement: %w", err)
+		}
+		if !bytes.Equal(last.NewKey, cur) {
+			return wire.Errorf(wire.CodeListConflict, "the account changed meanwhile")
+		}
+	}
 	if len(resets) >= account.MaxResets {
 		return wire.Errorf(wire.CodeForbidden, "the account was reset too often; create a new one")
 	}
@@ -356,7 +384,7 @@ func (s *Service) Delete(ctx context.Context, c *reqauth.Caller, in *wire.Delete
 	if err := account.VerifyDelete(cur.AIK, c.Device.UserID, in.TimestampMs, in.Sig); err != nil {
 		return verifyError(err, "deletion statement")
 	}
-	devices, err := s.store.DeleteAccount(ctx, cur.UserID, cur.AIK, int64(in.TimestampMs), in.Sig, s.now().Add(s.cfg.UsernameHold))
+	devices, err := s.store.DeleteAccount(ctx, cur.UserID, c.DeviceID, cur.AIK, int64(in.TimestampMs), in.Sig, s.now().Add(s.cfg.UsernameHold))
 	if errors.Is(err, db.ErrConflict) || errors.Is(err, db.ErrNotFound) {
 		return wire.Errorf(wire.CodeListConflict, "the account changed meanwhile")
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -108,7 +109,8 @@ func (f *files) each(batch int, fn func(hashes [][]byte) error) error {
 	for i := range 256 {
 		entries, err := os.ReadDir(filepath.Join(f.objects(), fmt.Sprintf("%02x", i)))
 		if err != nil {
-			return err
+			slog.Warn("read an attachment directory", "error", err)
+			continue
 		}
 		for _, e := range entries {
 			hash, err := hex.DecodeString(e.Name())

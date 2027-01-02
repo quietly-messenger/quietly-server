@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -77,6 +78,7 @@ type API struct {
 	lookups  *ratelimit.Addresses
 	links    *ratelimit.Addresses
 	parts    *ratelimit.Addresses
+	large    counter
 }
 
 // New builds the API.
@@ -167,10 +169,71 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 	// The history of account keys makes this answer as large as a lookup, and
 	// like a lookup it goes to anybody who knows the user id.
 	var e *wire.Error
-	if errors.As(err, &e) && e.Deleted != nil && !a.lookups.Allow("deleted:", a.sourceKey(r)) {
-		err = wire.RateLimited(time.Hour/time.Duration(a.opts.LookupsPerHour), "too many lookups")
+	if errors.As(err, &e) && e.DeletedUser != "" {
+		if !a.allowLookup(w, r, "deleted") {
+			return
+		}
+		deleted, err := a.auth.Deletion(r.Context(), e.DeletedUser)
+		if err != nil {
+			a.fail(w, r, err)
+			return
+		}
+		a.answer(w, r, e.Code.Status(), e.Body(deleted))
+		return
 	}
 	wire.WriteError(w, err)
+}
+
+// answer writes an answer that may be large. Somebody who reads slowly keeps it
+// in memory for a while, so there are only a few at a time for one address.
+func (a *API) answer(w http.ResponseWriter, r *http.Request, status int, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	if len(b) > largeAnswer {
+		key := a.sourceKey(r)
+		if !a.large.enter(key) {
+			wire.WriteError(w, wire.RateLimited(10*time.Second, "too many large answers at once"))
+			return
+		}
+		defer a.large.leave(key)
+	}
+	wire.WriteEncoded(w, status, b)
+}
+
+const (
+	largeAnswer = 256 << 10
+	largeAtOnce = 8 // per source address
+)
+
+// counter counts what is in progress per key.
+type counter struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (c *counter) enter(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n[key] >= largeAtOnce {
+		return false
+	}
+	if c.n == nil {
+		c.n = map[string]int{}
+	}
+	c.n[key]++
+	return true
+}
+
+func (c *counter) leave(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.n[key]--
+	if c.n[key] == 0 {
+		delete(c.n, key)
+	}
 }
 
 // decode parses a JSON body and checks its version.
@@ -300,7 +363,7 @@ func (a *API) userByName(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
-	wire.WriteJSON(w, http.StatusOK, out)
+	a.answer(w, r, http.StatusOK, out)
 }
 
 func (a *API) userByID(w http.ResponseWriter, r *http.Request) {
@@ -312,7 +375,7 @@ func (a *API) userByID(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
-	wire.WriteJSON(w, http.StatusOK, out)
+	a.answer(w, r, http.StatusOK, out)
 }
 
 func (a *API) bundle(w http.ResponseWriter, r *http.Request) {

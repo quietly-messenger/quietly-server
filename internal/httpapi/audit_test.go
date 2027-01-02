@@ -19,6 +19,7 @@ import (
 
 	"github.com/quietly-messenger/quietly-crypto/account"
 
+	"github.com/quietly-messenger/quietly-server/internal/db"
 	"github.com/quietly-messenger/quietly-server/internal/home"
 	"github.com/quietly-messenger/quietly-server/internal/settings"
 	"github.com/quietly-messenger/quietly-server/internal/testkit"
@@ -267,21 +268,24 @@ func TestJitterLosesNoWake(t *testing.T) {
 	}
 }
 
+// subscribed registers an account whose device uses a push provider.
+func subscribed(t *testing.T, s *testkit.Server, name string) (*testkit.Device, *testkit.Distributor) {
+	t.Helper()
+	d, up := testkit.Register(t, s.URL, name), testkit.NewDistributor(t)
+	in := up.Subscription()
+	d.PutPush(in)
+	in.Activation = up.Next("activate").Value
+	if !d.PutPush(in) {
+		t.Fatal("not active")
+	}
+	return d, up
+}
+
 // One endpoint that answers slowly holds up nobody else's wakes.
 func TestSlowPushEndpoint(t *testing.T) {
 	t.Parallel()
 	s := testkit.Start(t, nil)
-	subscribe := func(name string) (*testkit.Device, *testkit.Distributor) {
-		d, up := testkit.Register(t, s.URL, name), testkit.NewDistributor(t)
-		in := up.Subscription()
-		d.PutPush(in)
-		in.Activation = up.Next("activate").Value
-		if !d.PutPush(in) {
-			t.Fatal("not active")
-		}
-		return d, up
-	}
-	bob, up := subscribe("bob")
+	bob, up := subscribed(t, s, "bob")
 	release := make(chan struct{})
 	var requests atomic.Int32
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -293,7 +297,7 @@ func TestSlowPushEndpoint(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 	var eves []*testkit.Device
 	for i := range 20 {
-		eve, _ := subscribe(fmt.Sprintf("eve%d", i))
+		eve, _ := subscribed(t, s, fmt.Sprintf("eve%d", i))
 		eves = append(eves, eve)
 	}
 	// On another host name than bob's, like another provider.
@@ -378,16 +382,24 @@ func TestAnnouncedBytesAreGivenBack(t *testing.T) {
 	}
 }
 
-// Uploads without a single part block their recipient only for a short time.
-func TestEmptyUploadsAreForgotten(t *testing.T) {
+// Uploads that nobody continues block their recipient only for a short time.
+func TestIdleUploadsAreForgotten(t *testing.T) {
 	t.Parallel()
 	s := testkit.Start(t, behindProxy)
 	bob := testkit.Register(t, s.URL, "bob")
 	object := testkit.Object(t, 1)
+	var first *testkit.Upload
 	create := func(i int) *testkit.Response {
 		u := testkit.NewUpload(s.URL, object)
 		u.Source = fmt.Sprintf("198.51.100.%d", i)
-		return u.Create(t, bob, bob.Acc.Contact)
+		r := u.Create(t, bob, bob.Acc.Contact)
+		if r.Status == 201 && i%2 == 1 {
+			u.Put(t, 0, u.Part(0)).Want(t, 204, "")
+			if first == nil {
+				first = u
+			}
+		}
+		return r
 	}
 	full := false
 	for i := 1; i < 100 && !full; i++ {
@@ -396,8 +408,10 @@ func TestEmptyUploadsAreForgotten(t *testing.T) {
 	if !full {
 		t.Fatal("no limit")
 	}
-	s.Exec(t, `UPDATE attachments SET upload_until = upload_until - interval '31 minutes'`)
+	s.Exec(t, `UPDATE attachments SET touched_at = touched_at - interval '31 minutes'`)
 	create(200).Want(t, 201, "")
+	// They can still be finished.
+	first.Call(t, http.MethodPost, "/complete", nil).Want(t, 204, "")
 }
 
 func TestStoredBytesUnderConcurrency(t *testing.T) {
@@ -482,4 +496,167 @@ func TestWakesDoNotWaitForTheSweep(t *testing.T) {
 	cancel()
 	<-done
 	srv.Close()
+}
+
+// An account can register push endpoints on many host names, and get new devices
+// for more of them. That holds up nobody's wakes either.
+func TestManyPushEndpointsOfOneAccount(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	bob, up := subscribed(t, s, "bob")
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var connections atomic.Int32
+	go func() { // takes connections and says nothing
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connections.Add(1)
+			t.Cleanup(func() { _ = c.Close() })
+		}
+	}()
+	eve := testkit.Register(t, s.URL, "eve")
+	a, refused := eve.Acc, 0
+	put := func(l wire.SignedList, records ...wire.Bytes) {
+		eve.Call(http.MethodPut, "/v2/device-list", &wire.PutDeviceList{V: wire.Version, SignedList: l, Records: records}).Want(t, 204, "")
+		a.Accept(t, l)
+	}
+	for i := range 4 {
+		d := testkit.NewDevice(t, s.URL, a, uint16(2+i))
+		put(a.Next(t, nil, eve.Entry(true), d.Entry(false)), d.Rec)
+		for h := range 10 {
+			url := fmt.Sprintf("http://127.0.%d.%d:%d/", i+1, h+1, ln.Addr().(*net.TCPAddr).Port)
+			in := up.Subscription()
+			in.Endpoint = &url
+			if d.Call(http.MethodPut, "/v2/devices/self/push", in).Status == 429 {
+				refused++
+			}
+		}
+		put(a.Next(t, nil, eve.Entry(true)))
+	}
+	if refused != 20 {
+		t.Errorf("%d of 40 registrations refused, want 20", refused)
+	}
+	testkit.To(bob, 4096).Send(t, s.URL).Want(t, 202, "")
+	select {
+	case <-up.Got:
+	case <-time.After(2 * time.Second):
+		t.Error("bob is not woken")
+	}
+	if n := connections.Load(); n > 1 {
+		t.Errorf("%d connections at once for one account", n)
+	}
+}
+
+// A wake that was decided and could not be sent is not forgotten: not by a
+// restart, and not if the provider is out of order for a while.
+func TestUnsentPushes(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	bob, up := subscribed(t, s, "bob")
+	s.Stop()
+	time.Sleep(200 * time.Millisecond)
+	testkit.Intro(t, bob, 4096).Send(t, s.URL).Want(t, 202, "")
+	// The state after the server was stopped during the push.
+	s.Exec(t, `UPDATE account_devices SET wake_pending = true, intro_wake_next = NULL, intro_wake_last = now()`)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.Home.Run(ctx); close(done) }()
+	up.Next("wake")
+	for deadline := time.Now().Add(5 * time.Second); s.Count(t, `SELECT count(*) FROM account_devices WHERE wake_pending`) > 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("not noted as sent")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	k := db.DeviceKey{UserID: bob.Acc.ID.String(), DeviceID: bob.ID}
+	now := time.Now()
+	planned := func() int {
+		return s.Count(t, `SELECT count(*) FROM account_devices WHERE intro_wake_next > now() AND wake_next IS NULL`)
+	}
+	if err := s.Store.WakeAgain(t.Context(), k, now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if planned() != 0 {
+		t.Error("planned again although the last wake arrived")
+	}
+	s.Exec(t, `UPDATE account_devices SET wake_pending = true, intro_wake_next = NULL`)
+	if err := s.Store.WakeAgain(t.Context(), k, now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if planned() != 1 {
+		t.Error("not planned again")
+	}
+}
+
+// The same reset several times at once is one reset and its repeats.
+func TestResetRunsIntoItsRepeat(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	for i := range 10 {
+		alice := testkit.Register(t, s.URL, fmt.Sprintf("alice%d", i))
+		_, key := newCode(t)
+		fresh, in := prepareReset(t, alice.Acc, s.URL, key)
+		var wg sync.WaitGroup
+		for range 6 {
+			wg.Go(func() { sendReset(fresh, in).Want(t, 200, "") })
+		}
+		wg.Wait()
+	}
+}
+
+// A phone that was replaced by a restore cannot finish the deletion of the
+// account.
+func TestReplacedPhoneCannotDelete(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	phone := testkit.Register(t, s.URL, "alice")
+	a := phone.Acc
+	body := testkit.JSON(t, a.DeleteStatement(t, a.AIK, time.Now()))
+	finish := stall(t, s.URL, http.MethodDelete, "/v2/account", phone.Sign(http.MethodDelete, "/v2/account", body), body)
+	fresh := testkit.NewDevice(t, s.URL, a, 2)
+	in := restoreBody(a.Next(t, nil, fresh.Entry(true)))
+	in.Record, in.SignedManifest = fresh.Rec, fresh.Manifest(1)
+	fresh.Call(http.MethodPost, "/v2/account/restore", in).Want(t, 204, "")
+	if r := finish(); r.Status/100 != 4 {
+		t.Errorf("deletion by the replaced phone: %d", r.Status)
+	}
+	fresh.Call(http.MethodGet, "/v2/account/state", nil).Want(t, 200, "")
+}
+
+// Somebody who does not read what they asked for can keep only a few large
+// answers in the server's memory.
+func TestLargeAnswersAtOnce(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, func(c *settings.Settings) { c.ContactPerMinute = 10_000 })
+	bob := testkit.Register(t, s.URL, "bob")
+	for range 70 {
+		testkit.To(bob, 64<<10).Send(t, s.URL).Want(t, 202, "")
+	}
+	const path = "/v2/messages?limit=500"
+	host := strings.TrimPrefix(s.URL, "http://")
+	for range 8 {
+		c, err := new(net.Dialer).DialContext(t.Context(), "tcp", host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		_ = c.(*net.TCPConn).SetReadBuffer(4096)
+		_, _ = fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\n", path, host)
+		_ = bob.Sign(http.MethodGet, path, nil).Write(c)
+		_, _ = fmt.Fprint(c, "\r\n")
+		if line, _ := bufio.NewReaderSize(c, 16).ReadString(' '); line != "HTTP/1.1 " {
+			t.Fatalf("answer %q", line)
+		}
+	}
+	bob.Call(http.MethodGet, path, nil).Want(t, 429, wire.CodeRateLimited)
+	bob.Call(http.MethodGet, "/v2/messages?limit=1", nil).Want(t, 200, "") // small ones still work
 }

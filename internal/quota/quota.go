@@ -82,16 +82,20 @@ func (c *Counter) Take(now time.Time, n int64, charges ...Charge) bool {
 	return true
 }
 
-// Return gives back n that was taken and not used after all.
-func (c *Counter) Return(now time.Time, n int64, charges ...Charge) {
+// Return gives back n that was taken at the time taken and not used after all.
+func (c *Counter) Return(now, taken time.Time, n int64, charges ...Charge) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.rotate(now)
+	window := c.cur
+	if taken.Before(c.start) {
+		window = c.prev
+	}
 	for _, ch := range charges {
-		if left := c.cur[ch.Key] - n; left > 0 {
-			c.cur[ch.Key] = left
+		if left := window[ch.Key] - n; left > 0 {
+			window[ch.Key] = left
 		} else {
-			delete(c.cur, ch.Key)
+			delete(window, ch.Key)
 		}
 	}
 }
@@ -128,7 +132,7 @@ func (a *Addresses) Key(now time.Time, scope, addr string) string {
 func (a *Addresses) Charge(now time.Time, scope, addr string, limit int64) Charge {
 	day := now.Unix() / 86400
 	a.mu.Lock()
-	if day != a.day {
+	if day > a.day { // a request that began before midnight does not turn it back
 		if day == a.day+1 {
 			a.before = a.key
 		} else {
