@@ -108,7 +108,7 @@ func NewSender(key []byte, contact string, allowInsecureDev bool) (*Sender, erro
 		return nil, fmt.Errorf("push key: %w", err)
 	}
 	return &Sender{
-		client: NewClient(5*time.Second, allowInsecureDev), key: k, public: pub, contact: contact, allowInsecure: allowInsecureDev,
+		client: NewClient(10*time.Second, allowInsecureDev), key: k, public: pub, contact: contact, allowInsecure: allowInsecureDev,
 	}, nil
 }
 

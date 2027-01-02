@@ -410,6 +410,12 @@ func TestIdleUploadsAreForgotten(t *testing.T) {
 	}
 	s.Exec(t, `UPDATE attachments SET touched_at = touched_at - interval '31 minutes'`)
 	create(200).Want(t, 201, "")
+	// Sending the same part again does not bring one back.
+	before := s.Count(t, `SELECT count(*) FROM attachments WHERE touched_at > now() - interval '30 minutes'`)
+	first.Put(t, 0, first.Part(0)).Want(t, 204, "")
+	if n := s.Count(t, `SELECT count(*) FROM attachments WHERE touched_at > now() - interval '30 minutes'`); n != before {
+		t.Error("a repeated part counts as activity")
+	}
 	// They can still be finished.
 	first.Call(t, http.MethodPost, "/complete", nil).Want(t, 204, "")
 }
@@ -577,8 +583,24 @@ func TestUnsentPushes(t *testing.T) {
 	cancel()
 	<-done
 
+	// An answer to an earlier wake does not confirm a later one.
 	k := db.DeviceKey{UserID: bob.Acc.ID.String(), DeviceID: bob.ID}
 	now := time.Now()
+	s.Exec(t, `UPDATE account_devices SET wake_pending = true, intro_wake_next = NULL, wake_seq = 7`)
+	if err := s.Store.WakeConfirmed(t.Context(), k, 6); err != nil {
+		t.Fatal(err)
+	}
+	if pending, seq, err := s.Store.WakePending(t.Context(), k, now); err != nil || !pending || seq != 7 {
+		t.Fatalf("pending %v, wake %d, %v", pending, seq, err)
+	}
+	for _, started := range []bool{true, false} {
+		if lost, err := s.Store.PendingPushes(t.Context(), now, !started); err != nil || len(lost) != 1 {
+			t.Fatalf("%d pushes to repeat, %v", len(lost), err)
+		}
+	}
+	if err := s.Store.WakeConfirmed(t.Context(), k, 7); err != nil {
+		t.Fatal(err)
+	}
 	planned := func() int {
 		return s.Count(t, `SELECT count(*) FROM account_devices WHERE intro_wake_next > now() AND wake_next IS NULL`)
 	}
@@ -594,6 +616,32 @@ func TestUnsentPushes(t *testing.T) {
 	}
 	if planned() != 1 {
 		t.Error("not planned again")
+	}
+}
+
+// What one device can make the server send is limited, and the wake comes later.
+func TestPushLimit(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	bob, up := subscribed(t, s, "bob")
+	limited := func() bool {
+		return s.Count(t, `SELECT count(*) FROM account_devices WHERE wake_pending AND intro_wake_next > now() + interval '59 minutes'`) == 1
+	}
+	testkit.Intro(t, bob, 4096).Send(t, s.URL).Want(t, 202, "")
+	sent := 0
+	for deadline := time.Now().Add(20 * time.Second); !limited(); {
+		if time.Now().After(deadline) {
+			t.Fatal("no limit, or the wake was forgotten")
+		}
+		s.Exec(t, `UPDATE account_devices SET intro_wake_next = now() WHERE intro_wake_next IS NULL AND NOT wake_pending`)
+		select {
+		case <-up.Got:
+			sent++
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if sent != 60 {
+		t.Errorf("%d pushes in an hour", sent)
 	}
 }
 

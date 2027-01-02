@@ -35,7 +35,7 @@ const (
 
 	// storeTimeout bounds a write to the database that does not end with the
 	// request.
-	storeTimeout = 30 * time.Second
+	storeTimeout = 10 * time.Second
 )
 
 // Config holds the parameters of §17 that matter here.
@@ -139,18 +139,26 @@ func (s *Service) recount(ctx context.Context) error {
 // it returns. It goes on if the client hangs up, because nobody would know then
 // whether it took effect. If that is unknown all the same, it is counted anew.
 func (s *Service) change(ctx context.Context, fn func(context.Context) (int64, error)) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeTimeout)
-	defer cancel()
-	s.room.changing.RLock()
-	n, err := fn(ctx)
-	if err == nil {
-		s.room.add(n)
-	}
-	s.room.changing.RUnlock()
+	ctx = context.WithoutCancel(ctx)
+	err := s.changeCounted(ctx, fn)
 	if err != nil && !db.Expected(err) && !noSpace(err) {
+		ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+		defer cancel()
 		if err := s.recount(ctx); err != nil {
 			slog.Warn("count the attachments", "error", err) // the next clean-up does
 		}
+	}
+	return err
+}
+
+func (s *Service) changeCounted(ctx context.Context, fn func(context.Context) (int64, error)) error {
+	s.room.changing.RLock()
+	defer s.room.changing.RUnlock()
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	n, err := fn(ctx)
+	if err == nil {
+		s.room.add(n)
 	}
 	return err
 }
@@ -292,14 +300,7 @@ func (s *Service) PutPart(ctx context.Context, addr string, h Handle, part, leng
 	// Gone if the part was placed.
 	defer func() { _ = os.Remove(tmp) }()
 
-	lock := s.recipient(a.UserID)
-	lock.Lock()
-	err = s.change(ctx, func(ctx context.Context) (int64, error) {
-		return s.store.StorePart(ctx, a.IDHash, int(part), n, s.cfg.StoredBytes, s.now(), func() error {
-			return s.files.place(tmp, a.IDHash, int(part))
-		})
-	})
-	lock.Unlock()
+	err = s.storePart(ctx, a, part, n, tmp)
 	switch {
 	case errors.Is(err, db.ErrNotFound):
 		return notFound()
@@ -311,6 +312,17 @@ func (s *Service) PutPart(ctx context.Context, addr string, h Handle, part, leng
 		return storageFull()
 	}
 	return err
+}
+
+func (s *Service) storePart(ctx context.Context, a *db.Attachment, part, n int64, tmp string) error {
+	lock := s.recipient(a.UserID)
+	lock.Lock()
+	defer lock.Unlock()
+	return s.change(ctx, func(ctx context.Context) (int64, error) {
+		return s.store.StorePart(ctx, a.IDHash, int(part), n, s.cfg.StoredBytes, s.now(), func() error {
+			return s.files.place(tmp, a.IDHash, int(part))
+		})
+	})
 }
 
 func completed() error {
@@ -451,10 +463,10 @@ func (s *Service) Cleanup(ctx context.Context) error {
 			return err
 		}
 		for _, h := range dead {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if err := s.remove(ctx, h); err != nil {
-				if ctx.Err() != nil {
-					return err
-				}
 				slog.Warn("remove an expired attachment", "error", err)
 			}
 		}

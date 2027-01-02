@@ -112,11 +112,11 @@ func (s *Store) StorePart(ctx context.Context, idHash []byte, part int, n, maxLi
 			if live+n > maxLive {
 				return ErrQuota
 			}
+			if _, err := tx.Exec(ctx, `UPDATE attachments SET stored = stored + $2, touched_at = $3 WHERE id_hash = $1`,
+				idHash, n, now); err != nil {
+				return err
+			}
 			added = n
-		}
-		if _, err := tx.Exec(ctx, `UPDATE attachments SET stored = stored + $2, touched_at = $3 WHERE id_hash = $1`,
-			idHash, added, now); err != nil {
-			return err
 		}
 		return place()
 	})

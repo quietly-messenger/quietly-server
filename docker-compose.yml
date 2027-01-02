@@ -41,6 +41,8 @@ services:
       args:
         COMPONENT: server
     restart: unless-stopped
+    # Requests and clean-up get time to end.
+    stop_grace_period: 45s
     depends_on:
       migrate:
         condition: service_completed_successfully

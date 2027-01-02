@@ -6,6 +6,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,15 +20,16 @@ import (
 
 const writeTimeout = 10 * time.Second
 
-// wakePing marks the ping that follows a wake. Its pong says that the phone
-// has the wake: a write alone also succeeds on a dead connection.
-const wakePing = "wake"
+// wakePing marks the ping that follows a wake, and the number of the wake comes
+// after it. Its pong says that the phone has the wake: a write alone also
+// succeeds on a dead connection.
+const wakePing = "wake "
 
 // sockets are the wake sockets, at most one per device. The server sends the
 // pings here, so that the phone can sleep between them.
 type sockets struct {
 	ping, idle time.Duration
-	confirmed  func(db.DeviceKey)
+	confirmed  func(db.DeviceKey, int64)
 	upgrader   websocket.Upgrader
 
 	mu    sync.Mutex
@@ -35,7 +38,7 @@ type sockets struct {
 
 type socket struct {
 	ws    *websocket.Conn
-	wakes chan struct{} // one place: a second wake before the first was written adds nothing
+	wakes chan int64 // numbers. One place: a second wake before the first was written takes its place
 	done  chan struct{}
 	once  sync.Once
 }
@@ -47,14 +50,21 @@ func (c *socket) close() {
 	})
 }
 
-func (c *socket) wake() {
-	select {
-	case c.wakes <- struct{}{}:
-	default:
+func (c *socket) wake(seq int64) {
+	for {
+		select {
+		case c.wakes <- seq:
+			return
+		default:
+		}
+		select {
+		case <-c.wakes:
+		default:
+		}
 	}
 }
 
-func newSockets(ping, idle time.Duration, confirmed func(db.DeviceKey)) *sockets {
+func newSockets(ping, idle time.Duration, confirmed func(db.DeviceKey, int64)) *sockets {
 	return &sockets{
 		ping: ping, idle: idle, confirmed: confirmed, conns: map[db.DeviceKey]*socket{},
 		upgrader: websocket.Upgrader{
@@ -93,17 +103,17 @@ func (s *Service) Serve(w http.ResponseWriter, r *http.Request, token []byte) er
 	if again, err := find(ctx); err != nil || again != k {
 		return nil //nolint:nilerr // the client tries again and gets the answer
 	}
-	if pending, err := s.store.WakePending(ctx, k, s.now()); err != nil {
+	if pending, seq, err := s.store.WakePending(ctx, k, s.now()); err != nil {
 		slog.Warn("look for a pending wake", "error", err)
 	} else if pending {
-		c.wake()
+		c.wake(seq)
 	}
 	s.sockets.read(c, k)
 	return nil
 }
 
 func (s *sockets) add(k db.DeviceKey, ws *websocket.Conn) *socket {
-	c := &socket{ws: ws, wakes: make(chan struct{}, 1), done: make(chan struct{})}
+	c := &socket{ws: ws, wakes: make(chan int64, 1), done: make(chan struct{})}
 	s.mu.Lock()
 	old := s.conns[k]
 	s.conns[k] = c
@@ -124,14 +134,14 @@ func (s *sockets) remove(k db.DeviceKey, c *socket) {
 }
 
 // wake sends a wake to the device's socket and reports whether it has one.
-func (s *sockets) wake(k db.DeviceKey) bool {
+func (s *sockets) wake(k db.DeviceKey, seq int64) bool {
 	s.mu.Lock()
 	c := s.conns[k]
 	s.mu.Unlock()
 	if c == nil {
 		return false
 	}
-	c.wake()
+	c.wake(seq)
 	return true
 }
 
@@ -165,10 +175,10 @@ func (s *sockets) write(c *socket) {
 		select {
 		case <-c.done:
 			return
-		case <-c.wakes:
+		case seq := <-c.wakes:
 			_ = c.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
 			if err = c.ws.WriteMessage(websocket.TextMessage, wakeBody); err == nil {
-				err = c.ws.WriteControl(websocket.PingMessage, []byte(wakePing), time.Now().Add(writeTimeout))
+				err = c.ws.WriteControl(websocket.PingMessage, []byte(wakePing+strconv.FormatInt(seq, 10)), time.Now().Add(writeTimeout))
 			}
 		case <-t.C:
 			err = c.ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout))
@@ -192,10 +202,15 @@ func (s *sockets) read(c *socket, k db.DeviceKey) {
 	}
 	_ = alive()
 	c.ws.SetPongHandler(func(payload string) error {
-		if payload == wakePing {
-			s.confirmed(k)
+		if err := alive(); err != nil {
+			return err
 		}
-		return alive()
+		if number, ok := strings.CutPrefix(payload, wakePing); ok {
+			if seq, err := strconv.ParseInt(number, 10, 64); err == nil {
+				s.confirmed(k, seq)
+			}
+		}
+		return nil
 	})
 	ping := c.ws.PingHandler()
 	c.ws.SetPingHandler(func(payload string) error {

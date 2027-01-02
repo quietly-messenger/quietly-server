@@ -183,7 +183,7 @@ Not signed. Headers `X-Quietly-Version` and `X-Quietly-Delivery-Token: <b64(32)>
   "gap": { "id": 3, "contact": 2, "intro": 1, "since": 0, "until": 0 } }
 ```
 
-Messages come in order of arrival and come again until they are acknowledged, so acknowledge before fetching on. One answer holds at most `limit` messages (500 at most) and about 4 MiB of content. `remaining` counts everything that waits and is not in this answer. `gap` is there only if messages were refused because the queue was full.
+Messages come in order of arrival and come again until they are acknowledged, so acknowledge before fetching on. One answer holds at most `limit` messages (500 at most) and about 4 MiB of content. The client has about 30 seconds plus one for every 16 KiB to read it, so on a slow connection ask for fewer. `remaining` counts everything that waits and is not in this answer. `gap` is there only if messages were refused because the queue was full.
 
 ### `POST /v2/messages/ack`
 

@@ -19,7 +19,7 @@ For whoever runs the server. What the server can and cannot see is in [THREAT_MO
 - [ ] `/v2/wake` has a read timeout above 15 minutes. Otherwise locked phones lose their connection all the time.
 - [ ] `client_max_body_size` is at least `1m`.
 - [ ] The proxy passes on the name as the client wrote it, with the port: `proxy_set_header Host $http_host`.
-- [ ] The error log of the proxy does not collect addresses either: nginx writes the client and the path for every request that fails, so use `error_log … crit`.
+- [ ] The error log of the proxy does not collect addresses either: nginx writes the client and the path for every request that fails, so use `error_log … crit`, which leaves only rare ones.
 - [ ] Access logs are off or short-lived: a log with addresses and times is the metadata that the protocol tries not to collect. Never log request headers or bodies. Tokens, attachment ids and link ids travel in headers.
 
 **Who may register**
@@ -28,7 +28,7 @@ For whoever runs the server. What the server can and cannot see is in [THREAT_MO
 
 **Data**
 
-- [ ] PostgreSQL is not reachable from outside and has a password of its own, not the default. `POSTGRES_PASSWORD` counts only when the volume is created. For an existing one, run `docker compose exec postgres psql -U quietly -c "\password quietly"`, which asks for the new password, write it into `DATABASE_URL` (special characters percent-encoded) and `POSTGRES_PASSWORD`, and run `docker compose up -d`. In `.env`, write `$$` for `$`. On another machine, use `sslmode=verify-full`.
+- [ ] PostgreSQL is not reachable from outside and has a password of its own, not the default. `POSTGRES_PASSWORD` counts only when the volume is created. For an existing one, run `docker compose exec postgres psql -U quietly -c "\password quietly"`, which asks for the new password, write it into `DATABASE_URL` (special characters percent-encoded) and `POSTGRES_PASSWORD`, and run `docker compose up -d`. In `.env`, write `$$` for `$`. On another machine, use `sslmode=verify-full`. The server opens up to 16 connections, or more with `pool_max_conns` in the URL.
 - [ ] `ATTACHMENT_TOTAL_MB` fits the disk with room to spare. Above it uploads are refused and messages go on. A disk that is full stops everything.
 - [ ] `ATTACHMENT_DIR` is used by one server process only.
 - [ ] Database backups exist, are encrypted, and are deleted after a while. They hold waiting messages in encrypted form, intro tokens and metadata. Leave the attachments out: they expire anyway.
