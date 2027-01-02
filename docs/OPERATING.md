@@ -43,7 +43,7 @@ quietly-server admin registration show | open | invite | closed
 quietly-server admin invite create [--uses 1] [--expires 7d] [--label TEXT]
 quietly-server admin invite list
 quietly-server admin invite revoke <id>
-quietly-server admin journal forget
+quietly-server admin journal forget      # only when the server does not start because of it, see below
 ```
 
 `create` prints the code once. Hand it over in person or through a channel you trust. At most 100 uses and 90 days. Do not write names into labels: together with the day an account was created, a label says who was invited. `closed` also stops invites that were handed out already. None of the modes touches existing accounts.
@@ -54,13 +54,22 @@ There is no command to read, reset or take over an account. The server cannot do
 
 The server writes every accepted change of an account (registration, device list, restore, reset, deletion, tokens) into a file outside the database, `accounts.jsonl`, before it tells the app that the change was accepted. When it starts on a database that is older than the file, it checks the signatures of what is missing and applies it, before it accepts requests. So a restored backup does not bring back devices and account keys that were replaced since.
 
-- **A write that fails** gives the app an error, and the app repeats the change. So a full or missing journal disk stops registrations and changes of accounts. Messages go on.
-- **Entries are kept for 90 days** (`JOURNAL_KEEP_DAYS`). That has to be longer than the age of the oldest backup that you would restore. A registration takes about 12 kB, and each later change up to 20 kB.
+- **A write that fails** gives the app an error, and the app repeats the change. So a full or missing journal disk stops registrations and changes of accounts. Messages go on. Once the disk has room again, the server writes what is missing by itself.
+- **Entries are kept for 90 days** (`JOURNAL_KEEP_DAYS`). That has to be longer than the age of the oldest backup that you would restore. Once a day at most, older ones are dropped, and for that the disk needs room for a second copy. Watch its size: a registration takes about 12 kB, a device list 10 to 30 kB. An account can change its list and each of its tokens 100 times a day.
 - **What is in it:** user ids, usernames, public keys, device lists, intro tokens, hashes of contact tokens, and when each change was made. No messages, no addresses, no invites. Accounts that were deleted stay in it until the time is over. Treat it like a database backup.
 - **Copy it** as often as you like while the server runs. A copy may end in the middle of a line.
 - **One server process** uses it, and the file `accounts.jsonl.lock` beside it makes sure of that. Do not edit it: every line carries a checksum over all before it.
 
-The server does not start if the file is missing or does not go with the database, because going on would quietly lose what it is for. If the file is really lost, or if the message says that it does not reach back far enough, run `admin journal forget` and start again. The server then applies what the file has, or begins a new one.
+The server does not start if the file is missing or does not go with the database, because going on would quietly lose what it is for. If the file is really lost, or if the message says that it does not reach back far enough, tell the server to go on with what there is. It then applies what the file has, or begins a new one:
+
+```
+docker compose run --rm --no-deps server admin journal forget
+docker compose up -d
+```
+
+If the message says that the file is **damaged** and names a line, keep the file under another name, and put the intact lines before that one in its place with the same owner: `head -n <line - 1> accounts.jsonl.damaged > accounts.jsonl`. Then run the two commands above. Changes after that line are still in the database, unless you have just restored a backup.
+
+After both, and after the server ran with `JOURNAL_FILE=off`, **make a new backup of the database**. The journal lacks something now, so older backups can no longer be restored without loss.
 
 ## Restoring a backup
 
@@ -78,16 +87,16 @@ docker compose run --rm migrate
 docker compose run --rm --no-deps server admin registration closed
 docker compose run --rm --no-deps server admin invite list      # revoke what you do not know
 docker compose up -d
-docker compose logs server | grep journal
+docker compose logs server | grep journal      # repeat until it says "applied the journal"
 ```
 
-**Keep the journal where it is.** Do not delete or replace it with a copy from the day of the backup: its newest entries are what you need. The log then says how many entries were `applied`, `known` already, and `refused`. Refused ones are listed above that line. There should be none, unless the journal had a gap.
+**Keep the journal where it is.** Do not delete or replace it with a copy from the day of the backup: its newest entries are what you need. The log then says how many entries were `applied`, `known` already, and `refused`. Refused ones are listed above that line. There should be none, unless the journal had a gap. A long journal takes a while, about a minute for 50,000 entries.
 
 Some things come back or are lost even so:
 
 - **Invites that were used or revoked** since the backup, and the registration mode of that time. That is why the steps above close the registration first. Open it again when the invites are right.
 - **Messages** that waited at the time of the backup are delivered once more, which the apps notice, and those that arrived since are gone.
-- **Prekeys:** the apps upload new ones when they notice. A device that was linked since the backup cannot be written to until it has been online.
+- **Prekeys:** one-time prekeys that were used since the backup are handed out a second time, until the app uploads new ones. A device that was linked since the backup cannot be written to until it has been online.
 
 **Without the journal** an old backup can lock people out:
 

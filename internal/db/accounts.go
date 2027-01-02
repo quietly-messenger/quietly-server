@@ -121,7 +121,7 @@ func (s *Store) CreateAccount(ctx context.Context, a *Account, d *NewDevice, inv
 		if err := insertDevice(ctx, tx, a.UserID, d); err != nil {
 			return err
 		}
-		return note(ctx, tx, entry)
+		return note(ctx, tx, a.UserID, entry)
 	})
 }
 
@@ -263,7 +263,7 @@ func (s *Store) ApplyList(ctx context.Context, c *ListChange) error {
 		if err := applyList(ctx, tx, c); err != nil {
 			return err
 		}
-		return note(ctx, tx, c.Entry)
+		return note(ctx, tx, c.UserID, c.Entry)
 	})
 }
 
@@ -309,8 +309,8 @@ const resetJump = 100
 func replaceIdentity(ctx context.Context, tx pgx.Tx, userID string, n *NewIdentity) error {
 	if err := tx.QueryRow(ctx, `
 		UPDATE accounts SET aik = $2,
-			intro_token = $3, intro_token_ver = GREATEST(intro_token_ver + $5, $6),
-			contact_hash = $4, contact_token_ver = GREATEST(contact_token_ver + $5, $7)
+			intro_token = $3, intro_token_ver = LEAST(GREATEST(intro_token_ver + $5, $6), 4294967295),
+			contact_hash = $4, contact_token_ver = LEAST(GREATEST(contact_token_ver + $5, $7), 4294967295)
 		WHERE user_id = $1 RETURNING intro_token_ver, contact_token_ver`,
 		userID, n.AIK, n.IntroToken, n.ContactHash, resetJump, int64(n.IntroTokenVer), int64(n.ContactTokenVer)).Scan(&n.IntroTokenVer, &n.ContactTokenVer); err != nil {
 		return err
@@ -359,7 +359,7 @@ func (s *Store) PutIntroToken(ctx context.Context, k DeviceKey, token []byte, ve
 			k.UserID, token, ver); err != nil {
 			return err
 		}
-		return note(ctx, tx, entry)
+		return note(ctx, tx, k.UserID, entry)
 	})
 }
 
@@ -412,18 +412,20 @@ func (s *Store) PutContactToken(ctx context.Context, k DeviceKey, hash []byte, v
 				return err
 			}
 		}
-		oldest := int64(ver) - maxOldTokens
+		keep := maxOldTokens
 		if stopPrevious {
-			oldest = int64(ver)
+			keep = 0
 		}
-		tag, err := tx.Exec(ctx, `DELETE FROM old_contact_tokens WHERE user_id = $1 AND ver < $2`, k.UserID, oldest)
+		tag, err := tx.Exec(ctx, `
+			DELETE FROM old_contact_tokens WHERE user_id = $1 AND ver NOT IN (
+				SELECT ver FROM old_contact_tokens WHERE user_id = $1 ORDER BY ver DESC LIMIT $2)`, k.UserID, keep)
 		if err != nil {
 			return err
 		}
 		if repeat && tag.RowsAffected() == 0 {
 			return nil // nothing has changed
 		}
-		return note(ctx, tx, entry)
+		return note(ctx, tx, k.UserID, entry)
 	})
 }
 
@@ -472,7 +474,7 @@ func (s *Store) DeleteAccount(ctx context.Context, userID string, by uint16, exp
 		if err != nil {
 			return err
 		}
-		return note(ctx, tx, entry)
+		return note(ctx, tx, userID, entry)
 	})
 	return devices, err
 }

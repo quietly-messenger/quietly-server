@@ -3,11 +3,15 @@ package httpapi_test
 import (
 	"bytes"
 	"errors"
+	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/quietly-messenger/quietly-crypto/account"
 
@@ -145,6 +149,73 @@ func TestJournalAfterARestoredBackup(t *testing.T) {
 	}
 }
 
+// A backup that is older than the journal reaches. The operator lets the server
+// go on with what is there: later entries do not depend on those that are gone.
+func TestJournalThatWasPruned(t *testing.T) {
+	t.Parallel()
+	var cfg *settings.Settings
+	s := testkit.Start(t, func(c *settings.Settings) { cfg = c })
+	d := testkit.Register(t, s.URL, "alice")
+	restore := s.Backup(t)
+	pc := testkit.NewDevice(t, s.URL, d.Acc, 2)
+	l := d.Acc.Next(t, nil, d.Entry(true), pc.Entry(false))
+	d.Call(http.MethodPut, "/v2/device-list", &wire.PutDeviceList{V: wire.Version, SignedList: l, Records: []wire.Bytes{pc.Rec}}).Want(t, 204, "")
+	d.Acc.Accept(t, l)
+	keep := cfg.JournalKeep
+	cfg.JournalKeep = -49 * time.Hour // as if two days had gone by
+	restart(t, s)
+	if err := s.Home.Tidy(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := lines(t, s.Journal()); n != 0 {
+		t.Fatalf("%d entries left", n)
+	}
+	cfg.JournalKeep = keep
+	restart(t, s)
+	l = d.Acc.Next(t, nil, d.Entry(true), pc.Entry(false))
+	d.Call(http.MethodPut, "/v2/device-list", &wire.PutDeviceList{V: wire.Version, SignedList: l}).Want(t, 204, "")
+	restore()
+	if err := s.Restart(t); !errors.Is(err, journal.ErrLost) || !strings.Contains(err.Error(), "does not reach back") {
+		t.Fatal(err)
+	}
+	if err := s.Store.ForgetJournal(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restart(t, s)
+	if st := state(t, pc); st.ListVersion != 3 {
+		t.Errorf("%+v", st)
+	}
+}
+
+// Running without a journal for a while leaves a gap. The server says so and
+// goes on.
+func TestJournalOffAndOn(t *testing.T) { //nolint:paralleltest // replaces the logger
+	var cfg *settings.Settings
+	s := testkit.Start(t, func(c *settings.Settings) { cfg = c; c.UsernameHold = 0 })
+	d := testkit.Register(t, s.URL, "alice")
+	d.DeleteAccount().Want(t, 204, "")
+	path := cfg.JournalFile
+	cfg.JournalFile = ""
+	restart(t, s)
+	again := testkit.Register(t, s.URL, "alice") // the name was free
+	cfg.JournalFile = path
+	var out syncBuffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&out, nil)))
+	defer slog.SetDefault(old)
+	restart(t, s)
+	if log := out.String(); !strings.Contains(log, "make a new backup") || !strings.Contains(log, "known=2 refused=0") {
+		t.Error(log)
+	}
+	state(t, again)
+	again.DeleteAccount().Want(t, 204, "")
+	out.Reset()
+	restart(t, s)
+	if log := out.String(); strings.Contains(log, "backup") {
+		t.Error(log)
+	}
+}
+
 func lines(t *testing.T, path string) int {
 	t.Helper()
 	b, err := os.ReadFile(path) //nolint:gosec // a temporary file
@@ -154,39 +225,131 @@ func lines(t *testing.T, path string) int {
 	return bytes.Count(b, []byte("\n")) - 1
 }
 
+// journalFails makes every write to the journal fail until the function that it
+// returns is called.
+func journalFails(t *testing.T, s *testkit.Server) (repair func()) {
+	t.Helper()
+	s.Exec(t, `CREATE OR REPLACE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$`)
+	s.Exec(t, `CREATE TRIGGER fail BEFORE DELETE ON journal_outbox FOR EACH STATEMENT EXECUTE FUNCTION fail()`)
+	return func() { t.Helper(); s.Exec(t, `DROP TRIGGER fail ON journal_outbox`) }
+}
+
 // A change is answered only after its entry is in the file. If that fails, the
-// client repeats it.
+// client repeats it, and nothing tells it in the meantime that it went through.
 func TestChangeThatIsNotInTheJournal(t *testing.T) {
 	t.Parallel()
 	s := testkit.Start(t, nil)
 	d := testkit.Register(t, s.URL, "alice")
-	n := lines(t, s.Journal())
-	if n != 1 {
+	identity := func(d *testkit.Device) *testkit.Response {
+		return testkit.Get(t, s.URL+"/v2/identity/"+d.Acc.ID.String())
+	}
+	if n := lines(t, s.Journal()); n != 1 {
 		t.Fatalf("%d entries for a registration", n)
 	}
-	s.Exec(t, `CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$`)
-	s.Exec(t, `CREATE TRIGGER fail BEFORE DELETE ON journal_outbox FOR EACH STATEMENT EXECUTE FUNCTION fail()`)
-	l := d.Acc.Next(t, nil, d.Entry(true))
-	put := &wire.PutDeviceList{V: wire.Version, SignedList: l}
-	d.Call(http.MethodPut, "/v2/device-list", put).Want(t, 500, wire.CodeInternalError)
-	d.Call(http.MethodPut, "/v2/device-list", put).Want(t, 500, wire.CodeInternalError) // a repeat must not hide it
-	tok := &wire.PutIntroToken{V: wire.Version, Token: testkit.Random(32), Ver: 2}
-	d.Call(http.MethodPut, "/v2/account/intro-token", tok).Want(t, 500, wire.CodeInternalError)
-	s.Exec(t, `DROP TRIGGER fail ON journal_outbox`)
-	d.Call(http.MethodPut, "/v2/device-list", put).Want(t, 204, "")
-	d.Call(http.MethodPut, "/v2/account/intro-token", tok).Want(t, 204, "")
-	if c := s.Count(t, `SELECT count(*) FROM journal_outbox`); c != 0 {
-		t.Errorf("%d entries wait", c)
+	phone := testkit.NewDevice(t, s.URL, d.Acc, 2)
+	list := d.Acc.Next(t, nil, d.Entry(true))
+	d.Acc.Accept(t, list)
+	restore := restoreBody(d.Acc.Next(t, nil, phone.Entry(true)))
+	restore.Record, restore.SignedManifest = phone.Rec, phone.Manifest(1)
+	d.Acc.Accept(t, restore.SignedList)
+	_, key := newCode(t)
+	fresh, reset := prepareReset(t, d.Acc, s.URL, key)
+	for _, c := range []struct {
+		name string
+		d    *testkit.Device
+		call func() *testkit.Response
+		want int
+	}{
+		{"list", d, func() *testkit.Response {
+			return d.Call(http.MethodPut, "/v2/device-list", &wire.PutDeviceList{V: wire.Version, SignedList: list})
+		}, 204},
+		{"restore", phone, func() *testkit.Response { return phone.Call(http.MethodPost, "/v2/account/restore", restore) }, 204},
+		{"reset", fresh, func() *testkit.Response { return sendReset(fresh, reset) }, 200},
+		{"intro token", fresh, func() *testkit.Response {
+			return fresh.Call(http.MethodPut, "/v2/account/intro-token", &wire.PutIntroToken{V: wire.Version, Token: d.Acc.IntroToken, Ver: 102})
+		}, 204},
+		{"contact token", fresh, func() *testkit.Response {
+			return fresh.Call(http.MethodPut, "/v2/account/contact-token", &wire.PutContactToken{V: wire.Version, Hash: testkit.Hash(d.Acc.Contact), Ver: 102})
+		}, 204},
+	} {
+		repair := journalFails(t, s)
+		for _, r := range []*testkit.Response{c.call(), c.call(), c.d.Call(http.MethodGet, "/v2/account/state", nil), identity(c.d)} {
+			if r.Status != 500 {
+				t.Errorf("%s: got %d %s", c.name, r.Status, r.Code())
+			}
+		}
+		repair()
+		n := lines(t, s.Journal())
+		c.call().Want(t, c.want, "")
+		if waits := s.Count(t, `SELECT count(*) FROM journal_outbox`); waits != 0 || lines(t, s.Journal()) <= n {
+			t.Errorf("%s: %d entries wait after the repeat", c.name, waits)
+		}
+		n = lines(t, s.Journal())
+		c.call().Want(t, c.want, "")
+		if got := lines(t, s.Journal()); got != n {
+			t.Errorf("%s: a repeat made %d entries", c.name, got-n)
+		}
+		state(t, c.d)
 	}
-	n = lines(t, s.Journal())
-	d.Call(http.MethodPut, "/v2/device-list", put).Want(t, 204, "")
-	if got := lines(t, s.Journal()); got != n {
-		t.Errorf("a repeat made %d entries", got-n)
+
+	// A registration and a deletion cannot be repeated. Asking again tells.
+	bob, in := testkit.NewAccount(t, s.URL, "bob")
+	testkit.SolvePow(t, s.URL, in)
+	repair := journalFails(t, s)
+	bob.Call(http.MethodPost, "/v2/accounts", in).Want(t, 500, wire.CodeInternalError)
+	identity(bob).Want(t, 500, wire.CodeInternalError)
+	testkit.Get(t, s.URL+"/v2/users/alice").Want(t, 200, "")
+	identity(fresh).Want(t, 200, "") // others are not affected
+	repair()
+	identity(bob).Want(t, 200, "")
+	if n := s.Count(t, `SELECT count(*) FROM journal_outbox`); n != 0 {
+		t.Errorf("registration: %d entries wait after the lookup", n)
 	}
-	restart(t, s) // entries that are in the file twice do no harm
-	if st := state(t, d); st.ListVersion != 2 || st.IntroTokenVer != 2 {
-		t.Errorf("%+v", st)
+	repair = journalFails(t, s)
+	bob.DeleteAccount().Want(t, 500, wire.CodeInternalError)
+	bob.DeleteAccount().Want(t, 500, wire.CodeInternalError)
+	repair()
+	bob.DeleteAccount().Want(t, 403, wire.CodeDeviceRevoked)
+	if n := s.Count(t, `SELECT count(*) FROM journal_outbox`); n != 0 {
+		t.Errorf("deletion: %d entries wait after the answer", n)
 	}
+
+	// Entries that are in the file twice do no harm.
+	want := state(t, fresh)
+	s.Exec(t, `DELETE FROM server_settings WHERE name = 'journal_position'`)
+	restart(t, s)
+	if got := state(t, fresh); !reflect.DeepEqual(got, want) {
+		t.Errorf("%+v, want %+v", got, want)
+	}
+}
+
+// The journal is as large as what accounts write into it.
+func TestChangesAreLimited(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, func(c *settings.Settings) { c.JournalFile = "" })
+	d := testkit.Register(t, s.URL, "alice")
+	pc := testkit.NewDevice(t, s.URL, d.Acc, 2)
+	put := func(l wire.SignedList, records ...wire.Bytes) *testkit.Response {
+		return d.Call(http.MethodPut, "/v2/device-list", &wire.PutDeviceList{V: wire.Version, SignedList: l, Records: records})
+	}
+	l := d.Acc.Next(t, nil, d.Entry(true), pc.Entry(false))
+	put(l, pc.Rec).Want(t, 204, "")
+	d.Acc.Accept(t, l)
+	ver := uint32(1)
+	token := func(d *testkit.Device) *testkit.Response {
+		return d.Call(http.MethodPut, "/v2/account/intro-token", &wire.PutIntroToken{V: wire.Version, Token: testkit.Random(32), Ver: ver + 1})
+	}
+	for range 100 {
+		token(pc).Want(t, 204, "")
+		ver++
+	}
+	token(pc).Want(t, 429, wire.CodeRateLimited)
+	if st := state(t, d); st.IntroTokenVer != ver {
+		t.Errorf("version %d: the refused change was made", st.IntroTokenVer)
+	}
+	// The PC cannot keep the phone from removing it.
+	token(d).Want(t, 204, "")
+	put(d.Acc.Next(t, nil, d.Entry(true))).Want(t, 204, "")
 }
 
 // The server stopped after the commit and before it wrote to the file.
@@ -194,7 +357,7 @@ func TestEntriesThatWaitAtTheStart(t *testing.T) {
 	t.Parallel()
 	s := testkit.Start(t, nil)
 	d := testkit.Register(t, s.URL, "alice")
-	s.Exec(t, `INSERT INTO journal_outbox (entry) VALUES ('{"type":"intro","at":1}')`)
+	s.Exec(t, `INSERT INTO journal_outbox (user_id, entry) VALUES ($1, '{"type":"intro","at":1}')`, d.Acc.ID.String())
 	n := lines(t, s.Journal())
 	restart(t, s)
 	if got := lines(t, s.Journal()); got != n+1 {
@@ -266,12 +429,19 @@ func TestForgedJournalEntries(t *testing.T) {
 		{Type: journal.Intro, UserID: id, IntroToken: testkit.Random(32), IntroVer: 5000},
 		{Type: journal.List, UserID: "../x"},
 		{Type: "x", UserID: id},
+		// These are not signed, and must not stop the server either.
+		{Type: journal.Intro, UserID: id, IntroVer: 2},
+		{Type: journal.Contact, UserID: id, ContactVer: 2},
+		{Type: journal.Contact, UserID: id, ContactVer: 2, ContactHash: testkit.Random(32), Until: math.MaxInt64},
+		{Type: journal.Contact, UserID: id, ContactVer: 2, ContactHash: testkit.Random(32), Until: math.MinInt64},
+		{Type: journal.List, UserID: id},
+		{Type: journal.Reset, UserID: id},
 	} {
 		b, err := e.Encode()
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Exec(t, `INSERT INTO journal_outbox (entry) VALUES ($1)`, b)
+		s.Exec(t, `INSERT INTO journal_outbox (user_id, entry) VALUES ($1, $2)`, id, b)
 	}
 	restart(t, s) // they are in the file now
 	s.Exec(t, `DELETE FROM server_settings WHERE name = 'journal_position'`)

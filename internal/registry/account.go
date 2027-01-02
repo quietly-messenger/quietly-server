@@ -44,6 +44,11 @@ func (s *Service) IdentityByID(ctx context.Context, userID string) (*wire.Identi
 	if err != nil {
 		return nil, identityError(err)
 	}
+	// With this answer a client finds out whether its own registration or
+	// restore went through (§13.3).
+	if err := s.Settle(ctx, userID); err != nil {
+		return nil, err
+	}
 	return identity(id), nil
 }
 
@@ -118,8 +123,9 @@ func (s *Service) PutDeviceList(ctx context.Context, c *reqauth.Caller, in *wire
 	return s.apply(ctx, cur, next, &db.ListChange{
 		List: listRow(in.SignedList, next), Add: newDevices(added, in.Records),
 		Entry: s.entry(&journal.Entry{
-			Type: journal.List, UserID: cur.UserID, List: in.List, ListSig: in.Sig, Records: in.Records,
-		}, nil),
+			Type: journal.List, UserID: cur.UserID, List: in.List, ListSig: in.Sig,
+			Records: allRecords(cur, next, in.Records),
+		}, byDevice(callerKey(c), "list"), nil),
 	})
 }
 
@@ -179,8 +185,9 @@ func (s *Service) Restore(ctx context.Context, q *reqauth.Request, in *wire.Rest
 	change := &db.ListChange{
 		List: listRow(in.SignedList, next), Add: newDevices(added, records),
 		Entry: s.entry(&journal.Entry{
-			Type: journal.List, UserID: cur.UserID, List: in.List, ListSig: in.SignedList.Sig, Records: records,
-		}, nil),
+			Type: journal.List, UserID: cur.UserID, List: in.List, ListSig: in.SignedList.Sig,
+			Records: allRecords(cur, next, records),
+		}, "restore "+cur.UserID, nil),
 	}
 	if fresh {
 		if change.Add[0].Manifest, err = s.checkManifest(dev, in.SignedManifest); err != nil {
@@ -260,7 +267,7 @@ func (s *Service) tryReset(ctx context.Context, q *reqauth.Request, in *wire.Res
 		List:        listRow(in.SignedList, next),
 		Add:         []db.NewDevice{{Device: db.Device{ID: dev.DeviceID, Record: in.Record}, Manifest: m}},
 		NewIdentity: n,
-		Entry:       s.entry(entry, func() { entry.IntroVer, entry.ContactVer = n.IntroTokenVer, n.ContactTokenVer }),
+		Entry:       s.entry(entry, "", func() { entry.IntroVer, entry.ContactVer = n.IntroTokenVer, n.ContactTokenVer }),
 	}); err != nil {
 		return nil, err
 	}
@@ -347,7 +354,7 @@ func (s *Service) PutIntroToken(ctx context.Context, c *reqauth.Caller, in *wire
 	if len(in.Token) != tokenSize {
 		return invalid("token must be %d bytes", tokenSize)
 	}
-	entry := s.entry(&journal.Entry{Type: journal.Intro, UserID: c.UserID, IntroToken: in.Token, IntroVer: in.Ver}, nil)
+	entry := s.entry(&journal.Entry{Type: journal.Intro, UserID: c.UserID, IntroToken: in.Token, IntroVer: in.Ver}, byDevice(callerKey(c), "intro"), nil)
 	if err := s.store.PutIntroToken(ctx, callerKey(c), in.Token, in.Ver, entry); err != nil {
 		return versionError(err, staleVersion)
 	}
@@ -362,7 +369,7 @@ func (s *Service) PutContactToken(ctx context.Context, c *reqauth.Caller, in *wi
 	until := s.now().Add(s.cfg.TokenOverlap)
 	entry := s.entry(&journal.Entry{
 		Type: journal.Contact, UserID: c.UserID, ContactHash: in.Hash, ContactVer: in.Ver, StopPrevious: in.StopPrevious, Until: until.UnixMilli(),
-	}, nil)
+	}, byDevice(callerKey(c), "contact"), nil)
 	if err := s.store.PutContactToken(ctx, callerKey(c), in.Hash, in.Ver, in.StopPrevious, until, entry); err != nil {
 		return versionError(err, staleVersion)
 	}
@@ -388,6 +395,9 @@ func versionError(err error, msg string) error {
 // State serves GET /v2/account/state. A positive start raises the device's
 // start counter (§14.2).
 func (s *Service) State(ctx context.Context, c *reqauth.Caller, start uint64) (*wire.AccountState, error) {
+	if err := s.Settle(ctx, c.UserID); err != nil {
+		return nil, err
+	}
 	before, err := s.store.RaiseStartCounter(ctx, c.UserID, c.DeviceID, start)
 	if err != nil {
 		return nil, versionError(err, "")
@@ -434,7 +444,7 @@ func (s *Service) Delete(ctx context.Context, c *reqauth.Caller, in *wire.Delete
 	hold := s.now().Add(s.cfg.UsernameHold)
 	entry := s.entry(&journal.Entry{
 		Type: journal.Delete, UserID: cur.UserID, StatementTS: in.TimestampMs, StatementSig: in.Sig, Until: hold.UnixMilli(),
-	}, nil)
+	}, "", nil)
 	devices, err := s.store.DeleteAccount(ctx, cur.UserID, c.DeviceID, cur.AIK, int64(in.TimestampMs), in.Sig, hold, entry)
 	if errors.Is(err, db.ErrConflict) || errors.Is(err, db.ErrNotFound) {
 		return wire.Errorf(wire.CodeListConflict, "the account changed meanwhile")

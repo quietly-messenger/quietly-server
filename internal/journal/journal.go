@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quietly-messenger/quietly-server/internal/db"
@@ -22,6 +23,25 @@ type Journal struct {
 	store *db.Store
 	mu    sync.Mutex // one writer
 	file  *file
+	// behind is set while changes wait because they could not be written.
+	behind atomic.Bool
+}
+
+// stored is what the database remembers of the journal.
+type stored struct {
+	Position
+	// Off means that the server ran without a journal.
+	Off bool `json:"off,omitempty"`
+}
+
+// Without notes in the database that the server runs without a journal, so that
+// a later one does not look complete.
+func Without(ctx context.Context, store *db.Store) error {
+	b, err := json.Marshal(stored{Off: true})
+	if err != nil {
+		return err
+	}
+	return store.SetJournalPosition(ctx, b)
 }
 
 // Apply applies an entry to the database. applied is false if the entry says
@@ -45,7 +65,7 @@ func lost(path, what string) error {
 // not have yet: a few entries after a crash, and everything since the backup
 // after an older database was restored.
 func Open(ctx context.Context, store *db.Store, path string, apply Apply) (*Journal, error) {
-	var at Position
+	var at stored
 	raw, err := store.JournalPosition(ctx)
 	known := err == nil
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
@@ -55,6 +75,13 @@ func Open(ctx context.Context, store *db.Store, path string, apply Apply) (*Jour
 		if err := json.Unmarshal(raw, &at); err != nil {
 			return nil, fmt.Errorf("stored position in the journal: %w", err)
 		}
+		known = !at.Off
+		if at.Off {
+			slog.Warn("the server ran without the journal, which lacks the changes of that time: " +
+				"make a new backup of the database now, because after restoring an older one accounts can be lost")
+		}
+	}
+	if known {
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 			return nil, lost(path, "the file is missing")
 		}
@@ -64,7 +91,7 @@ func Open(ctx context.Context, store *db.Store, path string, apply Apply) (*Jour
 		return nil, err
 	}
 	j := &Journal{store: store, file: f}
-	if err := j.start(ctx, at, known, created, apply); err != nil {
+	if err := j.start(ctx, at.Position, known, created, apply); err != nil {
 		f.close()
 		return nil, err
 	}
@@ -138,11 +165,12 @@ func (j *Journal) replay(ctx context.Context, after Position, apply Apply) error
 
 // Flush returns when every change that was committed before is in the file and
 // on disk. Until then nobody may be told that a change was accepted.
-func (j *Journal) Flush(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
-	defer cancel()
+func (j *Journal) Flush(ctx context.Context) (err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
+	defer cancel()
+	defer func() { j.behind.Store(err != nil) }()
 	waiting, err := j.store.JournalOutbox(ctx)
 	if err != nil {
 		return fmt.Errorf("journal: %w", err)
@@ -167,6 +195,18 @@ func (j *Journal) Flush(ctx context.Context) error {
 		return fmt.Errorf("journal: %w", err)
 	}
 	return nil
+}
+
+// Settle is Flush for somebody who only asks about an account: it does nothing
+// unless a change of that account could not be written before.
+func (j *Journal) Settle(ctx context.Context, userID string) error {
+	if !j.behind.Load() {
+		return nil
+	}
+	if waits, err := j.store.JournalWaits(ctx, userID); err != nil || !waits {
+		return err
+	}
+	return j.Flush(ctx)
 }
 
 // Prune drops entries that are older than keep.

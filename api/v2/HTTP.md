@@ -116,7 +116,7 @@ Errors: `forbidden` (not the primary), `list_conflict`, `device_limit_reached`, 
 { "v": "quietly/2", "hash": "b64(32)", "ver": 2, "stop_previous": false }
 ```
 
-Both tokens have versions, and the same rule holds for both: higher than the stored one by at most 1000, or a repeat of what is stored. Normally it is one higher. It may jump so that an account goes on after the operator had to restore a backup (§14.2). `stop_previous` is "stop now" of §11.1: it ends the overlap of all earlier contact tokens. It may also be set on a repeat of the current version. A replaced intro token stops working at once.
+Both tokens have versions, and the same rule holds for both: higher than the stored one by at most 1000, or a repeat of what is stored. Normally it is one higher. It may jump so that an account goes on after the operator had to restore a backup (§14.2). `stop_previous` is "stop now" of §11.1: it ends the overlap of all earlier contact tokens. It may also be set on a repeat of the current version. A replaced intro token stops working at once. A device can change each of them 100 times a day, and the device list as often; more gets `rate_limited`.
 
 ### `GET /v2/account/state?start=N`
 

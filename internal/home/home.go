@@ -130,6 +130,9 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 		}
 		reg.UseJournal(s.journal)
 	} else {
+		if err := journal.Without(ctx, store); err != nil {
+			return nil, fmt.Errorf("journal: %w", err)
+		}
 		slog.Warn("no journal of account changes (JOURNAL_FILE=off): after a restored backup, accounts can be lost")
 	}
 	api := httpapi.New(httpapi.Options{

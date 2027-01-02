@@ -143,6 +143,32 @@ func TestPrune(t *testing.T) {
 	}
 }
 
+// The new file is there, but perhaps not yet after a crash. Nothing may be
+// reported as written before the directory is synced.
+func TestPruneThatCouldNotSync(t *testing.T) {
+	t.Parallel()
+	path := written(t, pruneStep, 9*pruneStep)
+	f := open(t, path)
+	if err := f.prune(8 * pruneStep); err != nil {
+		t.Fatal(err)
+	}
+	here, err := f.f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if there, err := os.Stat(path); err != nil || !os.SameFile(here, there) {
+		t.Fatal("the open file is not the one with the name")
+	}
+	f.renamed, f.path = true, filepath.Join(t.TempDir(), "gone", "journal")
+	if err := f.append([][]byte{entryAt(10)}); err == nil {
+		t.Fatal("written before the directory was synced")
+	}
+	f.path = path
+	if err := f.append([][]byte{entryAt(10)}); err != nil || f.renamed {
+		t.Fatal(err)
+	}
+}
+
 func TestFailedWriteLeavesNothing(t *testing.T) {
 	t.Parallel()
 	path := written(t, 1)

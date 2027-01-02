@@ -18,6 +18,7 @@ import (
 	"github.com/quietly-messenger/quietly-crypto/account"
 
 	"github.com/quietly-messenger/quietly-server/internal/db"
+	"github.com/quietly-messenger/quietly-server/internal/quota"
 	"github.com/quietly-messenger/quietly-server/internal/reqauth"
 	"github.com/quietly-messenger/quietly-server/internal/wire"
 )
@@ -86,12 +87,13 @@ type Service struct {
 	cfg     Config
 	events  Events
 	journal Journal
+	changes *quota.Counter
 	now     func() time.Time
 }
 
 // New returns a Service. events may be nil.
 func New(store *db.Store, auth *reqauth.Auth, cfg Config, events Events) *Service {
-	return &Service{store: store, auth: auth, cfg: cfg, events: events, now: time.Now}
+	return &Service{store: store, auth: auth, cfg: cfg, events: events, changes: quota.NewCounter(24 * time.Hour), now: time.Now}
 }
 
 func (s *Service) changed(userID string, version uint32, removed []uint16) {

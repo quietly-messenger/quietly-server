@@ -335,6 +335,10 @@ func TestDeviceLimit(t *testing.T) {
 	l := p.Acc.Next(t, nil, p.Entry(true), b.Entry(false), c.Entry(false))
 	p.Call(http.MethodPut, "/v2/device-list", &wire.PutDeviceList{V: wire.Version, SignedList: l, Records: []wire.Bytes{b.Rec, c.Rec}}).
 		Want(t, 409, wire.CodeDeviceLimitReached)
+	phone := testkit.NewDevice(t, s.URL, p.Acc, 4)
+	body := restoreBody(p.Acc.Next(t, nil, b.Entry(false), c.Entry(false), phone.Entry(true)))
+	body.Record, body.SignedManifest, body.Records = phone.Rec, phone.Manifest(1), []wire.Bytes{b.Rec, c.Rec}
+	phone.Call(http.MethodPost, "/v2/account/restore", body).Want(t, 409, wire.CodeDeviceLimitReached)
 }
 
 // Two lists with the same version race; exactly one may win, and the stored
@@ -497,10 +501,25 @@ func TestTokenVersions(t *testing.T) {
 	contact(h4, 1004, false).Want(t, 409, wire.CodeConflict)
 	contact(h4, 1003, false).Want(t, 204, "")
 	contact(h4, 1002, false).Want(t, 409, wire.CodeConflict)
+	// The token before a jump stays valid like any other.
+	if old() != 1 {
+		t.Errorf("%d old tokens overlap after a jump, want 1", old())
+	}
+	for ver := uint32(1004); ver < 1030; ver += 2 {
+		h4 = testkit.Random(32)
+		contact(h4, ver, false).Want(t, 204, "")
+	}
+	for ver := uint32(1030); ver < 1040; ver++ {
+		h4 = testkit.Random(32)
+		contact(h4, ver, false).Want(t, 204, "")
+	}
+	if old() != 16 || s.Count(t, `SELECT min(ver) FROM old_contact_tokens`) != 1016 {
+		t.Errorf("%d old tokens, want the newest 16", old())
+	}
 
 	var st wire.AccountState
 	d.Call(http.MethodGet, "/v2/account/state", nil).Want(t, 200, "").JSON(t, &st)
-	if st.IntroTokenVer != 1002 || st.ContactTokenVer != 1003 || st.ListVersion != 1 || st.Username != "alice" || st.ManifestID != 1 {
+	if st.IntroTokenVer != 1002 || st.ContactTokenVer != 1039 || st.ListVersion != 1 || st.Username != "alice" || st.ManifestID != 1 {
 		t.Fatalf("state: %+v", st)
 	}
 	fp, err := account.AccountFingerprint(d.Acc.ID, d.Acc.AIK.PublicKey())

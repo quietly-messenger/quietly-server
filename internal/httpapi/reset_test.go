@@ -308,3 +308,15 @@ func TestDeletionAfterAReset(t *testing.T) {
 		t.Errorf("the statement does not verify: %v", err)
 	}
 }
+
+// Whoever has an infected linked device cannot use up the versions of the
+// tokens, so that the owner could not reset the account.
+func TestResetAtTheLastVersion(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	d := testkit.Register(t, s.URL, "alice")
+	s.Exec(t, `UPDATE accounts SET intro_token_ver = 4294967290, contact_token_ver = 4294967290`)
+	_, key := newCode(t)
+	fresh, in := prepareReset(t, d.Acc, s.URL, key)
+	sendReset(fresh, in).Want(t, 200, "")
+}

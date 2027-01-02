@@ -32,7 +32,7 @@ type Entry struct {
 	AIK     wire.Bytes   `json:"aik,omitempty"`     // register
 	List    wire.Bytes   `json:"list,omitempty"`    // register, list, reset
 	ListSig wire.Bytes   `json:"sig,omitempty"`     //
-	Records []wire.Bytes `json:"records,omitempty"` // of devices that are new
+	Records []wire.Bytes `json:"records,omitempty"` // of the devices in the list
 
 	// The identity-reset or the account-delete statement. For the second, only
 	// its time and signature are needed.

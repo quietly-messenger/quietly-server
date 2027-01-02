@@ -7,22 +7,22 @@ import (
 )
 
 // Entry makes the journal entry for a change. It is asked inside the
-// transaction, when everything about the change is known. Nil means that there
-// is no journal.
+// transaction, when everything about the change is known. An error undoes the
+// change. A nil Entry, or nothing in the result, means that there is none.
 type Entry func() ([]byte, error)
 
 // note stores the entry of a change, to be committed together with it. It has
 // to be the last statement: then the entries of an account have the order of
 // its changes, because the account row is locked.
-func note(ctx context.Context, tx pgx.Tx, e Entry) error {
+func note(ctx context.Context, tx pgx.Tx, userID string, e Entry) error {
 	if e == nil {
 		return nil
 	}
 	b, err := e()
-	if err != nil {
+	if err != nil || b == nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO journal_outbox (entry) VALUES ($1)`, b)
+	_, err = tx.Exec(ctx, `INSERT INTO journal_outbox (user_id, entry) VALUES ($1, $2)`, userID, b)
 	return err
 }
 
@@ -39,6 +39,12 @@ func (s *Store) JournalOutbox(ctx context.Context) ([]Noted, error) {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[Noted])
+}
+
+// JournalWaits reports whether a change of an account is not in the journal yet.
+func (s *Store) JournalWaits(ctx context.Context, userID string) (waits bool, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM journal_outbox WHERE user_id = $1)`, userID).Scan(&waits)
+	return waits, err
 }
 
 // JournalWritten removes entries that are in the journal, which now ends at the

@@ -174,6 +174,10 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 			return
 		}
 		deleted, err := a.auth.Deletion(r.Context(), e.DeletedUser)
+		if err == nil {
+			// For the client that deleted the account this is a success.
+			err = a.registry.Settle(r.Context(), e.DeletedUser)
+		}
 		if err != nil {
 			a.fail(w, r, err)
 			return

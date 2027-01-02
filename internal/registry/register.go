@@ -69,7 +69,7 @@ func (s *Service) Create(ctx context.Context, q *reqauth.Request, in *wire.Creat
 		Type: journal.Register, UserID: acc.UserID, AIK: in.AIK,
 		List: in.List, ListSig: in.SignedList.Sig, Records: []wire.Bytes{in.Record},
 		IntroToken: in.IntroToken, IntroVer: acc.IntroTokenVer, ContactHash: in.ContactToken.Hash, ContactVer: acc.ContactTokenVer,
-	}, nil)
+	}, "", nil)
 	switch err := s.store.CreateAccount(ctx, acc, dev, invite, entry); {
 	case errors.Is(err, db.ErrInviteInvalid):
 		return nil, wire.Errorf(wire.CodeInviteInvalid, "the invite is not valid")
