@@ -195,7 +195,9 @@ func (s *Service) Reset(ctx context.Context, q *reqauth.Request, in *wire.Reset)
 	if err != nil {
 		return nil, err
 	}
-	st, err := account.ParseReset(in.Reset.Statement)
+	// Its signature is checked before the history is read, which can be long.
+	reset := &account.SignedReset{Statement: in.Reset.Statement, Signature: in.Reset.Sig}
+	st, err := reset.Verify()
 	if err != nil {
 		return nil, verifyError(err, "reset statement")
 	}
@@ -206,20 +208,23 @@ func (s *Service) Reset(ctx context.Context, q *reqauth.Request, in *wire.Reset)
 	if !bytes.Equal(st.OldKey, cur.AIK) {
 		return nil, wire.Errorf(wire.CodeListConflict, "the account has another key by now")
 	}
-	next, added, err := account.VerifyReset(cur.AIK, st.NewKey, cur.list,
-		&account.SignedReset{Statement: in.Reset.Statement, Signature: in.Reset.Sig}, in.List, in.SignedList.Sig, in.Record)
-	if err != nil {
-		return nil, verifyError(err, "reset")
-	}
-	m, err := s.checkManifest(added, in.SignedManifest)
-	if err != nil {
-		return nil, err
-	}
 	history, err := s.store.ResetHistory(ctx, cur.UserID)
 	if err != nil {
 		return nil, err
 	}
 	if err := checkChain(history, st.NewKey); err != nil {
+		return nil, err
+	}
+	chain := make([]account.SignedReset, len(history))
+	for i, r := range history {
+		chain[i] = account.SignedReset{Statement: r.Statement, Signature: r.Sig}
+	}
+	next, added, err := account.VerifyReset(chain, cur.AIK, st.NewKey, cur.list, reset, in.List, in.SignedList.Sig, in.Record)
+	if err != nil {
+		return nil, verifyError(err, "reset")
+	}
+	m, err := s.checkManifest(added, in.SignedManifest)
+	if err != nil {
 		return nil, err
 	}
 	change := &db.ListChange{
