@@ -124,6 +124,18 @@ func invalid(format string, args ...any) error {
 	return wire.Errorf(wire.CodeInvalidPayload, format, args...)
 }
 
+// maxAhead is how far ahead of the server's clock a new list may be dated. One
+// from a clock that is far ahead would stay the newest until that time has come
+// (§3.3).
+const maxAhead = 5 * time.Minute
+
+func (s *Service) checkIssued(l *account.List) error {
+	if l.IssuedAt > uint64(s.now().Add(maxAhead).UnixMilli()) {
+		return wire.Errorf(wire.CodeTimestampOutOfWindow, "the device list is dated in the future")
+	}
+	return nil
+}
+
 // checkDevices applies the operator's device limit, which may be lower than
 // the five that fit into a list. An account that has more, because the limit
 // was lowered, can still remove some or sign the same ones again.

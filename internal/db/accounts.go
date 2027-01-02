@@ -340,7 +340,10 @@ func replaceIdentity(ctx context.Context, tx pgx.Tx, userID string, n *NewIdenti
 // restored (§11.1).
 const maxTokenJump = 1000
 
-func follows(ver, stored uint32) bool {
+func follows(k DeviceKey, ver, stored uint32) bool {
+	if k.DeviceID == 0 {
+		return ver > stored // it was accepted before, perhaps with a repair
+	}
 	return ver > stored && uint64(ver) <= uint64(stored)+maxTokenJump
 }
 
@@ -361,7 +364,7 @@ func (s *Store) PutIntroToken(ctx context.Context, k DeviceKey, token []byte, ve
 		if ver == curVer && bytes.Equal(token, cur) {
 			return nil
 		}
-		if !follows(ver, curVer) {
+		if !follows(k, ver, curVer) {
 			return ErrConflict
 		}
 		if _, err := tx.Exec(ctx, `UPDATE accounts SET intro_token = $2, intro_token_ver = $3 WHERE user_id = $1`,
@@ -407,7 +410,7 @@ func (s *Store) PutContactToken(ctx context.Context, k DeviceKey, hash []byte, v
 			return err
 		}
 		repeat := ver == curVer && bytes.Equal(hash, cur)
-		if !repeat && !follows(ver, curVer) {
+		if !repeat && !follows(k, ver, curVer) {
 			return ErrConflict
 		}
 		if !repeat {

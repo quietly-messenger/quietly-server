@@ -103,7 +103,7 @@ Signed by the primary. `records` holds one record for each device that is new in
 { "v": "quietly/2", "list": "…", "list_sig": "…", "records": [ "b64(3229)" ] }
 ```
 
-Errors: `forbidden` (not the primary), `list_conflict`, `device_limit_reached`, `suite_unsupported`, `signature_invalid`, `invalid_payload`. The primary device cannot hand over its role here; that is what a restore is for. The version may be any number above the stored one. `rate_limited` after 100 lists of one device or 300 lists and restores under one account key in a day.
+Errors: `forbidden` (not the primary), `list_conflict`, `device_limit_reached`, `suite_unsupported`, `signature_invalid`, `invalid_payload`. The primary device cannot hand over its role here; that is what a restore is for. The version may be any number above the stored one. Here and in a registration, restore and reset, `timestamp_out_of_window` means that `issued_at` of the list is more than 5 minutes ahead of the server's clock. `rate_limited` after 100 lists of one device or 300 lists and restores under one account key in a day.
 
 ### `PUT /v2/devices/self/prekeys`
 

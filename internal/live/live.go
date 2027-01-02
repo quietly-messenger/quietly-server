@@ -122,21 +122,24 @@ func (c *conn) send(f Frame) bool {
 }
 
 // Serve upgrades the request of an authenticated device and serves the
-// connection until it ends. stillListed is asked once the connection is
-// registered: the device may have been removed after it was authenticated.
-func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, userID string, deviceID uint16, stillListed func(context.Context) bool) {
+// connection until it ends. Meanwhile the device may have been removed, or
+// another one may have its id. So admit checks that, calls register, and tells
+// whether the connection may stay.
+func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, userID string, deviceID uint16, admit func(ctx context.Context, register func()) bool) {
 	sock, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return // Upgrade has answered
 	}
 	k := key{userID, deviceID}
 	c := &conn{ws: sock, out: make(chan Frame, backlog), done: make(chan struct{})}
-	h.mu.Lock()
-	old := h.conns[k]
-	h.conns[k] = c
-	h.mu.Unlock()
-	if old != nil {
-		old.close()
+	register := func() {
+		h.mu.Lock()
+		old := h.conns[k]
+		h.conns[k] = c
+		h.mu.Unlock()
+		if old != nil {
+			old.close()
+		}
 	}
 	defer func() {
 		h.mu.Lock()
@@ -150,7 +153,7 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, userID string, devic
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	defer cancel()
 	go h.write(c)
-	if !stillListed(ctx) {
+	if !admit(ctx, register) {
 		return
 	}
 	h.read(ctx, c, k)

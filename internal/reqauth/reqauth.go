@@ -60,6 +60,14 @@ func (a *Auth) Exclusive(userID string) (release func()) {
 	return l.Unlock
 }
 
+// Shared keeps the devices of an account from being replaced until release is
+// called.
+func (a *Auth) Shared(userID string) (release func()) {
+	l := a.lock(userID)
+	l.RLock()
+	return sync.OnceFunc(l.RUnlock)
+}
+
 func (a *Auth) lock(userID string) *sync.RWMutex {
 	h := sha256.Sum256([]byte(userID))
 	return &a.inUse[h[0]]
@@ -199,11 +207,10 @@ func (a *Auth) Verify(q *Request, dsk []byte) error {
 
 // Authenticate reads and verifies a request of an existing device. Its key is
 // the one in the current signed list. The caller has to call Release when the
-// request is done and before writing an answer that does not fit into a buffer:
-// whoever reads slowly would hold up a reset.
-func (a *Auth) Authenticate(w http.ResponseWriter, r *http.Request, bodyLimit int64) (_ *Caller, _ *Request, err error) {
-	var q *Request
-	q, err = a.Read(r)
+// request is done, and earlier before anything that can take long: a reset
+// waits for it, and then other accounts wait for the reset.
+func (a *Auth) Authenticate(w http.ResponseWriter, r *http.Request, bodyLimit int64) (*Caller, *Request, error) {
+	q, err := a.Read(r)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -216,11 +223,11 @@ func (a *Auth) Authenticate(w http.ResponseWriter, r *http.Request, bodyLimit in
 	if err := q.ReadBody(w, r, bodyLimit); err != nil {
 		return nil, nil, err
 	}
-	l := a.lock(q.UserID)
-	l.RLock()
+	release := a.Shared(q.UserID)
+	ok := false
 	defer func() {
-		if err != nil {
-			l.RUnlock()
+		if !ok { // also after a panic
+			release()
 		}
 	}()
 	d, err := a.lookup(r.Context(), q)
@@ -234,8 +241,9 @@ func (a *Auth) Authenticate(w http.ResponseWriter, r *http.Request, bodyLimit in
 	if err := a.Verify(q, rec.DSK); err != nil {
 		return nil, nil, err
 	}
+	ok = true
 	return &Caller{
-		Release: sync.OnceFunc(l.RUnlock),
+		Release: release,
 		UserID:  q.UserID, DeviceID: q.DeviceID, Primary: d.Primary,
 		Device: &account.Device{UserID: rec.UserID, DeviceID: rec.DeviceID, Primary: d.Primary, DSK: rec.DSK, IDK: rec.IDK},
 	}, q, nil

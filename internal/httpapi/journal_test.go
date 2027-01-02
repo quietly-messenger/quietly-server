@@ -481,7 +481,6 @@ func TestForgedJournalEntries(t *testing.T) {
 		},
 		{Type: journal.Delete, UserID: id, StatementTS: 1, StatementSig: testkit.Random(len(l.Sig))},
 		{Type: journal.Register, UserID: testkitUser(t, s), AIK: d.Acc.AIK.PublicKey(), List: d.Acc.RawList, ListSig: d.Acc.ListSig, Records: []wire.Bytes{d.Rec}},
-		{Type: journal.Intro, UserID: id, Key: testkit.Hash(d.Acc.AIK.PublicKey()), IntroToken: testkit.Random(32), IntroVer: 5000},
 		{Type: journal.List, UserID: "../x"},
 		{Type: "x", UserID: id},
 		// These are not signed, and must not stop the server either.

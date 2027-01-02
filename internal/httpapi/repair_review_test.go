@@ -299,8 +299,9 @@ func TestRepairEntryOnANewerBackup(t *testing.T) {
 			}
 			if r := d.Call(http.MethodGet, "/v2/account/state", nil); r.Status != 200 {
 				t.Errorf("the phone: %d %s", r.Status, r.Code())
-			} else if got := state(t, d); got.ListVersion != want.ListVersion {
-				t.Errorf("list version %d, want %d", got.ListVersion, want.ListVersion)
+			} else if got := state(t, d); got.ListVersion != want.ListVersion ||
+				got.IntroTokenVer != want.IntroTokenVer || got.ContactTokenVer != want.ContactTokenVer {
+				t.Errorf("%+v, want %+v", got, want)
 			}
 		})
 	}
@@ -433,4 +434,170 @@ func TestRepeatNeedsTheDevice(t *testing.T) {
 	if got := sendReset(fake, reset); got.Status < 400 {
 		t.Errorf("reset: %d", got.Status)
 	}
+}
+
+// The same when the request arrives while the reset is being stored. The row lock
+// stands for any delay between the check of the device and the write.
+func TestOldDeviceDuringTheReset(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	old := testkit.Register(t, s.URL, "alice")
+	d, in := resetTo(t, old.Acc, s.URL, 1)
+	tx, err := s.Pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both wait for the row of the account; the reset came first.
+	if _, err := tx.Exec(t.Context(), `SELECT 1 FROM accounts WHERE username = 'alice' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	r1 := make(chan *testkit.Response, 1)
+	r2 := make(chan *testkit.Response, 1)
+	go func() { r1 <- sendReset(d, in) }()
+	time.Sleep(200 * time.Millisecond)
+	evil := testkit.Random(32)
+	go func() {
+		r2 <- old.Call(http.MethodPut, "/v2/account/intro-token", &wire.PutIntroToken{V: wire.Version, Token: evil, Ver: 150})
+	}()
+	time.Sleep(200 * time.Millisecond)
+	_ = tx.Rollback(t.Context())
+	(<-r1).Want(t, 200, "")
+	if r := <-r2; r.Status != 401 {
+		t.Errorf("the old device: %d %s", r.Status, r.Code())
+	}
+}
+
+// While the journal is slow, only those wait who changed something.
+func TestSlowJournalHoldsUpNobodyElse(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	alice := testkit.Register(t, s.URL, "alice")
+	d, in := resetTo(t, alice.Acc, s.URL, 1)
+	tx, err := s.Pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(t.Context(), `SELECT 1 FROM server_settings WHERE name = 'journal_position' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		alice.Call(http.MethodPut, "/v2/account/intro-token", &wire.PutIntroToken{V: wire.Version, Token: testkit.Random(32), Ver: 2}).Want(t, 204, "")
+	})
+	time.Sleep(200 * time.Millisecond)
+	wg.Go(func() { sendReset(d, in).Want(t, 200, "") })
+	time.Sleep(200 * time.Millisecond)
+	// The new device is there, so the reset did not wait for the first change.
+	start := time.Now()
+	d.Call(http.MethodGet, "/v2/messages", nil).Want(t, 200, "")
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("fetching took %v", took)
+	}
+	_ = tx.Rollback(t.Context())
+	wg.Wait()
+}
+
+// Whatever a device asked before, a reset does not wait for it for ever.
+func TestEveryRequestEnds(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	old := testkit.Register(t, s.URL, "alice")
+	old.Call(http.MethodGet, "/v2/account/state", nil).Want(t, 200, "")
+	old.Call(http.MethodGet, "/v2/account/state?start=x", nil).Want(t, 400, wire.CodeInvalidPayload)
+	old.Call(http.MethodGet, "/v2/messages", nil).Want(t, 200, "")
+	old.Call(http.MethodGet, "/v2/messages?limit=x", nil).Want(t, 400, wire.CodeInvalidPayload)
+	old.Call(http.MethodPut, "/v2/devices/self/push", &wire.PutPush{V: wire.Version}).Want(t, 200, "")
+	old.Call(http.MethodPost, "/v2/messages/ack", &wire.AckMessages{V: wire.Version}).Want(t, 204, "")
+	old.Call(http.MethodPut, "/v2/device-list", &wire.PutDeviceList{V: wire.Version, SignedList: wire.SignedList{List: old.Acc.RawList, Sig: old.Acc.ListSig}}).Want(t, 204, "")
+	live := old.Connect()
+	sock, _ := wakeSocket(t, old)
+	d, in := resetTo(t, old.Acc, s.URL, 1)
+	done := make(chan *testkit.Response, 1)
+	go func() { done <- sendReset(d, in) }()
+	select {
+	case r := <-done:
+		r.Want(t, 200, "")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the reset waits")
+	}
+	live.WaitClosed()
+	sock.WaitClosed()
+	d.Connect()
+	testkit.To(d, 4096).Send(t, s.URL).Want(t, 202, "")
+}
+
+// A list from a clock that is ahead would stay the newest for too long.
+func TestListFromTheFuture(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, nil)
+	d := testkit.Register(t, s.URL, "alice")
+	a := d.Acc
+	ahead := func(by time.Duration) func(*account.List) {
+		return func(l *account.List) { l.IssuedAt = uint64(time.Now().Add(by).UnixMilli()) }
+	}
+	put := func(by time.Duration) *testkit.Response {
+		l := a.Next(t, ahead(by), d.Entry(true))
+		return d.Call(http.MethodPut, "/v2/device-list", &wire.PutDeviceList{V: wire.Version, SignedList: l})
+	}
+	put(6*time.Minute).Want(t, 401, wire.CodeTimestampOutOfWindow)
+
+	phone := testkit.NewDevice(t, s.URL, a, 150)
+	body := restoreBody(a.Next(t, ahead(6*time.Minute), phone.Entry(true)))
+	body.Record, body.SignedManifest = phone.Rec, phone.Manifest(1)
+	phone.Call(http.MethodPost, "/v2/account/restore", body).Want(t, 401, wire.CodeTimestampOutOfWindow)
+
+	_, in := resetTo(t, a, s.URL, 9)
+	_, key := newCode(t)
+	fresh := *a
+	fresh.AIK = key
+	n := testkit.NewDevice(t, s.URL, &fresh, 9)
+	in.Record, in.SignedManifest = n.Rec, n.Manifest(1)
+	in.SignedList = fresh.Next(t, ahead(6*time.Minute), n.Entry(true))
+	st, err := account.SignReset(a.AIK, a.ID, key.PublicKey(), in.List)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Reset = wire.ResetStatement{Statement: st.Statement, Sig: st.Signature}
+	sendReset(n, in).Want(t, 401, wire.CodeTimestampOutOfWindow)
+
+	other, reg := testkit.NewAccount(t, s.URL, "bob")
+	reg.SignedList = (&testkit.Account{ID: other.Acc.ID, AIK: other.Acc.AIK, List: &account.List{
+		UserID: other.Acc.ID, NextDeviceID: 1, Username: "bob", Host: other.Acc.Host,
+	}}).Next(t, ahead(6*time.Minute), other.Entry(true))
+	testkit.SolvePow(t, s.URL, reg)
+	other.Call(http.MethodPost, "/v2/accounts", reg).Want(t, 401, wire.CodeTimestampOutOfWindow)
+
+	put(4*time.Minute).Want(t, 204, "")
+}
+
+// The operator loads Monday's backup, the user restores on a new phone, and then
+// the operator loads Tuesday's, which has another restore with higher ids.
+func TestRepairAfterTwoBackups(t *testing.T) {
+	t.Parallel()
+	s := testkit.Start(t, func(c *settings.Settings) { c.JournalFile = "" })
+	first := testkit.Register(t, s.URL, "alice")
+	a := *first.Acc // the code and the list of Monday
+	monday := s.Backup(t)
+	restoreOn := func(version uint32, next uint16) (*testkit.Device, *wire.Restore) {
+		acc := a
+		d := testkit.NewDevice(t, s.URL, &acc, next-1)
+		body := restoreBody(acc.Next(t, func(l *account.List) { l.Version, l.NextDeviceID = version, next }, d.Entry(true)))
+		body.Record, body.SignedManifest = d.Rec, d.Manifest(1)
+		d.Call(http.MethodPost, "/v2/account/restore", body).Want(t, 204, "")
+		acc.Accept(t, body.SignedList)
+		return d, body
+	}
+	second, _ := restoreOn(29_980_000, 200)
+	tuesday := s.Backup(t)
+	monday()
+	restart(t, s)
+	third, body := restoreOn(29_980_100, 120)
+	tuesday()
+	restart(t, s)
+	state(t, second)
+	again := restoreBody(body.SignedList)
+	again.Records = []wire.Bytes{third.Rec}
+	third.Call(http.MethodPost, "/v2/account/restore", again).Want(t, 204, "")
+	state(t, third)
+	second.Call(http.MethodGet, "/v2/account/state", nil).Want(t, 404, wire.CodeDeviceUnknown)
 }

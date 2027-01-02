@@ -124,6 +124,9 @@ func (s *Service) checkNewAccount(q *reqauth.Request, in *wire.CreateAccount) (*
 	if err := s.verifyAs(q, dev); err != nil {
 		return nil, nil, err
 	}
+	if err := s.checkIssued(l); err != nil {
+		return nil, nil, err
+	}
 	row, err := s.manifestRow(m, in.SignedManifest)
 	if err != nil {
 		return nil, nil, err

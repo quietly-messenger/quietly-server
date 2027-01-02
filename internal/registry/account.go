@@ -108,11 +108,15 @@ func (s *Service) PutDeviceList(ctx context.Context, c *reqauth.Caller, in *wire
 		return err
 	}
 	if bytes.Equal(in.List, cur.List.Raw) {
+		c.Release()
 		return s.settled(ctx) // a repeat after a lost response
 	}
 	next, added, err := account.VerifyNextList(cur.AIK, cur.list, in.List, in.Sig, rawRecords(in.Records))
 	if err != nil {
 		return verifyError(err, "device list")
+	}
+	if err := s.checkIssued(next); err != nil {
+		return err
 	}
 	if next.Primary() != c.DeviceID {
 		return invalid("the primary device changes only by a restore")
@@ -125,6 +129,7 @@ func (s *Service) PutDeviceList(ctx context.Context, c *reqauth.Caller, in *wire
 			Type: journal.List, UserID: cur.UserID, List: in.List, ListSig: in.Sig,
 			Records: allRecords(cur, next, in.Records),
 		},
+		release: c.Release,
 		charges: charges("list", c.UserID, c.DeviceID, deviceChanges, keyLists),
 	}
 	return s.apply(ctx, cur, next, &db.ListChange{
@@ -174,6 +179,7 @@ func (s *Service) PutIntroToken(ctx context.Context, c *reqauth.Caller, in *wire
 	}
 	ch := &change{
 		entry:   &journal.Entry{Type: journal.Intro, UserID: c.UserID, IntroToken: in.Token, IntroVer: in.Ver},
+		release: c.Release,
 		charges: charges("intro", c.UserID, c.DeviceID, deviceChanges, keyTokens),
 	}
 	err := s.store.PutIntroToken(ctx, callerKey(c), in.Token, in.Ver, s.note(ch, nil))
@@ -191,6 +197,7 @@ func (s *Service) PutContactToken(ctx context.Context, c *reqauth.Caller, in *wi
 			Type: journal.Contact, UserID: c.UserID, ContactHash: in.Hash, ContactVer: in.Ver,
 			StopPrevious: in.StopPrevious, Until: until.UnixMilli(),
 		},
+		release: c.Release,
 		charges: charges("contact", c.UserID, c.DeviceID, deviceChanges, keyTokens),
 	}
 	err := s.store.PutContactToken(ctx, callerKey(c), in.Hash, in.Ver, in.StopPrevious, until, s.note(ch, nil))
@@ -233,6 +240,7 @@ func (s *Service) State(ctx context.Context, c *reqauth.Caller, start uint64) (*
 		return nil, fmt.Errorf("stored account key: %w", err)
 	}
 	// Settle comes after reading what is shown.
+	c.Release()
 	if err := s.Settle(ctx, c.UserID); err != nil {
 		return nil, err
 	}
@@ -264,7 +272,7 @@ func (s *Service) Delete(ctx context.Context, c *reqauth.Caller, in *wire.Delete
 		return verifyError(err, "deletion statement")
 	}
 	hold := s.now().Add(s.cfg.UsernameHold)
-	ch := &change{entry: &journal.Entry{
+	ch := &change{release: c.Release, entry: &journal.Entry{
 		Type: journal.Delete, UserID: cur.UserID, StatementTS: in.TimestampMs, StatementSig: in.Sig, Until: hold.UnixMilli(),
 	}}
 	devices, err := s.store.DeleteAccount(ctx, cur.UserID, c.DeviceID, cur.AIK, int64(in.TimestampMs), in.Sig, hold, s.note(ch, nil))

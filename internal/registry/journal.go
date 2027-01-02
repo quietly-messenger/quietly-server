@@ -221,13 +221,10 @@ func (s *Service) replayRest(ctx context.Context, cur *stored, e *journal.Entry)
 		return false, err
 	}
 	k := db.DeviceKey{UserID: e.UserID}
-	intro, err := tokenReplayed(s.store.PutIntroToken(ctx, k, e.IntroToken, e.IntroVer, nil), e.IntroVer, cur.IntroTokenVer)
-	if err != nil {
-		return false, err
-	}
+	intro, err1 := tokenReplayed(s.store.PutIntroToken(ctx, k, e.IntroToken, e.IntroVer, nil), e.IntroVer, cur.IntroTokenVer)
 	// The tokens before it ended with the old key.
-	contact, err := tokenReplayed(s.store.PutContactToken(ctx, k, e.ContactHash, e.ContactVer, true, s.now(), nil), e.ContactVer, cur.ContactTokenVer)
-	return applied || intro || contact, err
+	contact, err2 := tokenReplayed(s.store.PutContactToken(ctx, k, e.ContactHash, e.ContactVer, true, s.now(), nil), e.ContactVer, cur.ContactTokenVer)
+	return applied || intro || contact, errors.Join(err1, err2)
 }
 
 func (s *Service) replayChange(ctx context.Context, cur *stored, next *account.List, c *db.ListChange) (bool, error) {

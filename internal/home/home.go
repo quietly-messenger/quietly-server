@@ -68,8 +68,10 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 	if err != nil {
 		return nil, err
 	}
+	auth := reqauth.New(store, cfg.Hosts, cfg.AuthSkew)
 	waker := wake.New(store, sender, wake.Options{
 		Ping: cfg.WakePing, Idle: cfg.WakeIdle, AllowInsecureDev: cfg.PushInsecureDev, Scan: cfg.WakeScan,
+		Hold: auth.Shared,
 	})
 	arrived := func(e *wire.Envelope) {
 		if !e.Quiet {
@@ -114,7 +116,6 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 		return nil, err
 	}
 
-	auth := reqauth.New(store, cfg.Hosts, cfg.AuthSkew)
 	reg := registry.New(store, auth, registry.Config{
 		PowSecret:    secret,
 		PowBits:      cfg.PowBits,

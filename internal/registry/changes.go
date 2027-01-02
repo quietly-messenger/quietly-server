@@ -45,6 +45,8 @@ type change struct {
 	charges func(aik []byte) []quota.Charge
 	paid    []quota.Charge
 	at      time.Time // when they were paid
+	// release ends the use of the device, or is nil.
+	release func()
 }
 
 // charges makes a device pay and its account. An infected device must not use up
@@ -98,8 +100,12 @@ func (s *Service) note(c *change, fill func()) db.Entry {
 }
 
 // done ends a change. On success it returns once the change is in the journal.
+// Nobody else should have to wait for that.
 func (s *Service) done(ctx context.Context, c *change, err error) error {
 	if err == nil {
+		if c.release != nil {
+			c.release()
+		}
 		return s.settled(ctx)
 	}
 	if len(c.paid) > 0 {

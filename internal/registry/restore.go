@@ -96,6 +96,9 @@ func (s *Service) tryRestore(ctx context.Context, in *wire.Restore, dev *account
 	if out.Signer.DeviceID != dev.DeviceID || !bytes.Equal(out.Signer.DSK, dev.DSK) {
 		return invalid("only the primary device of the new list can send it")
 	}
+	if err := s.checkIssued(out.List); err != nil {
+		return err
+	}
 	c := &db.ListChange{List: listRow(in.SignedList, out.List), Add: newDevices(out.Added, records)}
 	for i := range c.Add {
 		// Devices that only come back upload their manifests themselves. A fresh
@@ -230,6 +233,9 @@ func (s *Service) tryReset(ctx context.Context, in *wire.Reset, dev *account.Dev
 	next, _, err := account.VerifyReset(history, cur.AIK, st.NewKey, cur.list, reset, in.List, in.SignedList.Sig, in.Record)
 	if err != nil {
 		return nil, verifyError(err, "reset")
+	}
+	if err := s.checkIssued(next); err != nil {
+		return nil, err
 	}
 	statement := []wire.ResetStatement{in.Reset}
 	n := &db.NewIdentity{

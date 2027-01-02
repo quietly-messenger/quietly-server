@@ -160,7 +160,7 @@ func TestConcurrentResets(t *testing.T) {
 	s := testkit.Start(t, nil)
 	phone := testkit.Register(t, s.URL, "alice")
 	var wg sync.WaitGroup
-	var won atomic.Int32
+	var won, listed atomic.Int32
 	for range 4 {
 		_, key := newCode(t)
 		d, in := prepareReset(t, phone.Acc, s.URL, key)
@@ -174,12 +174,13 @@ func TestConcurrentResets(t *testing.T) {
 	list := &wire.PutDeviceList{V: wire.Version, SignedList: phone.Acc.Next(t, nil, phone.Entry(true), pc.Entry(false)), Records: []wire.Bytes{pc.Rec}}
 	wg.Go(func() {
 		if phone.Call(http.MethodPut, "/v2/device-list", list).Status == 204 {
-			won.Add(1)
+			listed.Add(1)
 		}
 	})
 	wg.Wait()
-	if won.Load() != 1 {
-		t.Errorf("%d changes of one version succeeded", won.Load())
+	// A reset may follow the list, but not the other way round.
+	if won.Load() != 1 || listed.Load() > 1 {
+		t.Errorf("%d resets and %d lists succeeded", won.Load(), listed.Load())
 	}
 	verifyIdentity(t, phone.Acc, testkit.Get(t, s.URL+"/v2/users/alice"), phone.Acc.AIK.PublicKey())
 }

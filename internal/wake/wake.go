@@ -80,6 +80,7 @@ type message struct {
 
 // Service sends wakes.
 type Service struct {
+	hold      func(userID string) (release func())
 	store     *db.Store
 	sender    *webpush.Sender
 	insecure  bool
@@ -102,6 +103,10 @@ type job struct {
 // Options are the parameters of the wake socket, and whether push endpoints may
 // be local.
 type Options struct {
+	// Hold keeps the devices of an account from being replaced until release is
+	// called.
+	Hold func(userID string) (release func())
+
 	Ping, Idle       time.Duration
 	Scan             time.Duration // how often to look for what is due
 	AllowInsecureDev bool
@@ -115,6 +120,7 @@ func New(store *db.Store, sender *webpush.Sender, opts Options) *Service {
 		pushed: quota.NewCounter(time.Hour),
 		starts: quota.NewCounter(time.Hour), now: time.Now,
 	}
+	s.hold = opts.Hold
 	s.sockets = newSockets(opts.Ping, opts.Idle, func(k db.DeviceKey, seq int64) {
 		ctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
 		defer cancel()

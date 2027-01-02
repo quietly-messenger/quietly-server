@@ -82,8 +82,16 @@ func (a *API) websocket(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
-	c.Release() // the connection is checked once it can be found
-	a.hub.Serve(w, r, c.UserID, c.DeviceID, func(ctx context.Context) bool { return a.registry.Listed(ctx, c) })
+	c.Release() // the handshake can take long
+	a.hub.Serve(w, r, c.UserID, c.DeviceID, func(ctx context.Context, register func()) bool {
+		defer a.auth.Shared(c.UserID)()
+		if !a.registry.Listed(ctx, c) {
+			return false
+		}
+		register()
+		// Whoever removes the device now finds the connection.
+		return a.registry.Listed(ctx, c)
+	})
 }
 
 func (a *API) putPush(w http.ResponseWriter, r *http.Request) {

@@ -6,3 +6,7 @@ CREATE TABLE journal_outbox (
     user_id UUID  NOT NULL,
     entry   BYTEA NOT NULL
 );
+
+-- A new device may have the id of an old one after a reset (§3.6). A late answer
+-- to a wake of the old one must not count for the new one.
+ALTER TABLE account_devices ALTER COLUMN wake_seq SET DEFAULT floor(random() * 4503599627370496)::bigint;
