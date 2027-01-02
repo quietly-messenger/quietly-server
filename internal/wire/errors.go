@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -136,8 +137,27 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	b, err := json.Marshal(v)
+	if err != nil {
+		return // our own types always encode
+	}
+	// An answer with messages has several megabytes. A slow phone gets time for
+	// every piece and not only for the whole.
+	c := http.NewResponseController(w)
+	for piece := range slices.Chunk(b, pieceSize) {
+		if len(b) > pieceSize {
+			_ = c.SetWriteDeadline(time.Now().Add(pieceTimeout))
+		}
+		if _, err := w.Write(piece); err != nil {
+			return
+		}
+	}
 }
+
+const (
+	pieceSize    = 64 << 10
+	pieceTimeout = time.Minute
+)
 
 // WriteError writes err as the JSON error body. Anything that is not an *Error
 // becomes an internal_error without details.

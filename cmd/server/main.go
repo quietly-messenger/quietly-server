@@ -7,10 +7,13 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
+	"strings"
 	"syscall"
 	"time"
 
@@ -98,6 +101,23 @@ func serve(ctx context.Context) error {
 	return listen(ctx, cfg.Addr, srv, tlsCfg)
 }
 
+// noAddresses takes what net/http logs, and removes the client's address: when
+// somebody used the server, and from where, is not written down.
+type noAddresses struct{}
+
+var clientAddress = regexp.MustCompile(`(\d{1,3}(\.\d{1,3}){3}|\[[0-9A-Fa-f:.]+(%[^\]]*)?\]):\d+`)
+
+func (noAddresses) Write(p []byte) (int, error) {
+	msg := strings.TrimSpace(clientAddress.ReplaceAllString(string(p), "a client"))
+	// Scanners and lost connections cause most of these.
+	if strings.Contains(msg, "TLS handshake error") {
+		slog.Debug(msg)
+	} else {
+		slog.Warn(msg)
+	}
+	return len(p), nil
+}
+
 // listen serves until ctx ends. The timeouts bound slow and idle clients;
 // WebSocket handlers manage their own deadlines once they took the connection
 // over, and attachments extend theirs while data moves.
@@ -111,6 +131,7 @@ func listen(ctx context.Context, addr string, h http.Handler, tlsCfg *tls.Config
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 		TLSConfig:         tlsCfg,
+		ErrorLog:          log.New(noAddresses{}, "", 0),
 	}
 	done := make(chan error, 1)
 	go func() {

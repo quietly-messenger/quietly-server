@@ -4,6 +4,8 @@
 # Install:             copy to /etc/nginx/conf.d/, then sudo nginx -t && sudo systemctl reload nginx
 # Server .env:         SERVER_PORT=127.0.0.1:8080
 #                      TRUSTED_PROXIES=172.16.0.0/12
+#                      (the gateway of the Compose network; safe only as long as
+#                      the port is bound to 127.0.0.1)
 
 map $http_upgrade $quietly_connection {
     default upgrade;
@@ -14,6 +16,9 @@ server {
     listen 80;
     listen [::]:80;
     server_name chat.undecimodia.site;
+
+    # Who looked up whom and when is what the protocol tries not to collect.
+    access_log off;
     return 301 https://$host$request_uri;
 }
 
@@ -21,6 +26,9 @@ server {
     listen 443 ssl;
     listen [::]:443 ssl;
     server_name chat.undecimodia.site;
+
+    # Who looked up whom and when is what the protocol tries not to collect.
+    access_log off;
 
     ssl_certificate     /etc/letsencrypt/live/chat.undecimodia.site/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/chat.undecimodia.site/privkey.pem;
@@ -40,7 +48,7 @@ server {
     location = /v2/wake {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $quietly_connection;
@@ -51,7 +59,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         # Overwrite, never append: the server rate-limits by this address.
         proxy_set_header X-Forwarded-For $remote_addr;
         # WebSocket (/v2/ws).

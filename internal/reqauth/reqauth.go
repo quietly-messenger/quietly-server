@@ -108,8 +108,8 @@ func (a *Auth) Read(r *http.Request) (*Request, error) {
 	if q.sig, err = wire.DecodeBytes(sig); err != nil || len(q.sig) != account.SignatureSize {
 		return nil, wire.Errorf(wire.CodeSignatureMissing, "malformed X-Quietly-Signature")
 	}
-	if d := a.now().Sub(time.UnixMilli(q.signed.TimestampMS)); d > a.skew || d < -a.skew {
-		return nil, wire.Errorf(wire.CodeTimestampOutOfWindow, "timestamp outside window")
+	if err := a.checkTime(q); err != nil {
+		return nil, err
 	}
 	// The name is part of what was signed. Accepting any name would let another
 	// server pass on requests that were meant for it.
@@ -117,6 +117,13 @@ func (a *Auth) Read(r *http.Request) (*Request, error) {
 		return nil, wire.Errorf(wire.CodeSignatureInvalid, "this server does not answer to this host name")
 	}
 	return q, nil
+}
+
+func (a *Auth) checkTime(q *Request) error {
+	if d := a.now().Sub(time.UnixMilli(q.signed.TimestampMS)); d > a.skew || d < -a.skew {
+		return wire.Errorf(wire.CodeTimestampOutOfWindow, "timestamp outside window")
+	}
+	return nil
 }
 
 // ReadBody reads the body of r into q.
@@ -133,11 +140,26 @@ func (q *Request) ReadBody(w http.ResponseWriter, r *http.Request, limit int64) 
 	return nil
 }
 
-// Verify checks the signature of q under dsk and then records the nonce. The
-// nonce is recorded only for authentic requests (v1 §5.3).
-func (a *Auth) Verify(q *Request, dsk []byte) error {
+// VerifyKey checks the signature of q under a key that came with the request
+// itself. Anybody can make such a key and name any account with it, so the
+// nonce is not recorded: that would let strangers use up the room of a device.
+// The caller needs another reason why a repeat does no harm.
+func (a *Auth) VerifyKey(q *Request, dsk []byte) error {
+	// Again, because reading the body may have taken a while.
+	if err := a.checkTime(q); err != nil {
+		return err
+	}
 	if err := q.signed.Verify(dsk, q.sig); err != nil {
 		return wire.Errorf(wire.CodeSignatureInvalid, "signature does not verify")
+	}
+	return nil
+}
+
+// Verify checks the signature of q under dsk, the stored key of the device that
+// q names, and then records the nonce (v1 §5.3).
+func (a *Auth) Verify(q *Request, dsk []byte) error {
+	if err := a.VerifyKey(q, dsk); err != nil {
+		return err
 	}
 	device := q.UserID + "." + strconv.Itoa(int(q.DeviceID))
 	switch a.nonces.add(a.now(), device, q.signed.Nonce) {

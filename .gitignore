@@ -34,3 +34,7 @@ deploy/dev-certs/
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Certificates and database dumps
+tls/
+*.dump

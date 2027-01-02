@@ -73,20 +73,20 @@ type API struct {
 	wake     *wake.Service
 	link     *linkbox.Store
 	mode     func(context.Context) (registry.Mode, error)
-	requests *ratelimit.Limiter
-	lookups  *ratelimit.Limiter
-	links    *ratelimit.Limiter
-	parts    *ratelimit.Limiter
+	requests *ratelimit.Addresses
+	lookups  *ratelimit.Addresses
+	links    *ratelimit.Addresses
+	parts    *ratelimit.Addresses
 }
 
 // New builds the API.
 func New(opts Options, s Services) *API {
 	return &API{
 		opts: opts, auth: s.Auth, registry: s.Registry, mailbox: s.Mailbox, hub: s.Hub, blobs: s.Blobs, wake: s.Wake, mode: s.Mode, link: linkbox.New(),
-		requests: ratelimit.New(float64(opts.RequestsPerMinute)/60, opts.RequestsPerMinute, trackedAddresses),
-		lookups:  ratelimit.New(float64(opts.LookupsPerHour)/3600, opts.LookupsPerHour, trackedAddresses),
-		links:    ratelimit.New(linksPerHour/3600.0, linksPerHour, trackedAddresses),
-		parts:    ratelimit.New(partsPerMinute/60.0, partsPerMinute, trackedAddresses),
+		requests: ratelimit.NewAddresses(float64(opts.RequestsPerMinute)/60, opts.RequestsPerMinute, trackedAddresses),
+		lookups:  ratelimit.NewAddresses(float64(opts.LookupsPerHour)/3600, opts.LookupsPerHour, trackedAddresses),
+		links:    ratelimit.NewAddresses(linksPerHour/3600.0, linksPerHour, trackedAddresses),
+		parts:    ratelimit.NewAddresses(partsPerMinute/60.0, partsPerMinute, trackedAddresses),
 	}
 }
 
@@ -95,6 +95,9 @@ func (a *API) Register(r chi.Router) {
 	r.Route("/v2", func(r chi.Router) {
 		r.NotFound(a.limit(a.requests)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			wire.WriteError(w, wire.Errorf(wire.CodeNotFound, "no such endpoint"))
+		})).ServeHTTP)
+		r.MethodNotAllowed(a.limit(a.requests)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			wire.WriteError(w, wire.Errorf(wire.CodeNotFound, "no such endpoint for this method"))
 		})).ServeHTTP)
 		// Parts do not count as ordinary requests, so that a large file does not
 		// block the sender's messages (§10.2).
@@ -160,6 +163,12 @@ func (a *API) routes(r chi.Router) {
 func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 	if wire.CodeOf(err) == "" && !errors.Is(err, context.Canceled) {
 		slog.Error("request failed", "route", chi.RouteContext(r.Context()).RoutePattern(), "error", err)
+	}
+	// The history of account keys makes this answer as large as a lookup, and
+	// like a lookup it goes to anybody who knows the user id.
+	var e *wire.Error
+	if errors.As(err, &e) && e.Deleted != nil && !a.lookups.Allow("deleted:", a.sourceKey(r)) {
+		err = wire.RateLimited(time.Hour/time.Duration(a.opts.LookupsPerHour), "too many lookups")
 	}
 	wire.WriteError(w, err)
 }
@@ -275,7 +284,7 @@ func (a *API) reset(w http.ResponseWriter, r *http.Request) {
 
 // allowLookup meters one kind of first-contact lookup per source address.
 func (a *API) allowLookup(w http.ResponseWriter, r *http.Request, kind string) bool {
-	if a.lookups.Allow(kind + ":" + a.sourceKey(r)) {
+	if a.lookups.Allow(kind+":", a.sourceKey(r)) {
 		return true
 	}
 	wire.WriteError(w, wire.RateLimited(time.Hour/time.Duration(a.opts.LookupsPerHour), "too many lookups"))
@@ -345,10 +354,10 @@ func (a *API) accountState(w http.ResponseWriter, r *http.Request) {
 }
 
 // limit meters requests per source address.
-func (a *API) limit(l *ratelimit.Limiter) func(http.Handler) http.Handler {
+func (a *API) limit(l *ratelimit.Addresses) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !l.Allow(a.sourceKey(r)) {
+			if !l.Allow("", a.sourceKey(r)) {
 				wire.WriteError(w, wire.RateLimited(time.Minute, "too many requests"))
 				return
 			}

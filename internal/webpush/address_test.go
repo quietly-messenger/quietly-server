@@ -76,6 +76,11 @@ func TestValidateEndpointRejectsEmbeddedAndReservedRanges(t *testing.T) {
 		"[2002:a9fe:a9fe::1]",  // 6to4 embedding 169.254.169.254
 		"[2001::1]",            // Teredo
 		"[fec0::1]",            // site-local
+		"[::7f00:1]",           // IPv4-compatible
+		"[::ffff:0:7f00:1]",    // IPv4-translated
+		"[3fff::1]",
+		"[5f00::1]",
+		"192.88.99.1",
 		"0.1.2.3",
 		"198.18.0.1",
 		"240.0.0.1",

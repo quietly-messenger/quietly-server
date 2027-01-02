@@ -82,6 +82,53 @@ func (l *Limiter) Allow(key string) bool {
 	return true
 }
 
+func (l *Limiter) giveBack(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e, ok := l.entries[key]; ok {
+		e.tokens = min(e.tokens+1, l.burst)
+	}
+}
+
+// wide is how many /64 networks' worth of requests a /48 network gets.
+const wide = 16
+
+// Addresses meters clients by address: each IPv4 address and each IPv6 /64 has
+// a bucket, and the /48 around it one that is 16 times as large. Without the
+// second, a subscriber with a /48 has 65536 buckets, and using each of them
+// once also pushes out everyone else's.
+type Addresses struct{ near, far *Limiter }
+
+// NewAddresses builds the limiters. ratePerSec and burst are for one /64.
+func NewAddresses(ratePerSec float64, burst, maxKeys int) *Addresses {
+	return &Addresses{near: New(ratePerSec, burst, maxKeys), far: New(ratePerSec*wide, burst*wide, maxKeys)}
+}
+
+// Allow takes a token for key, which AddressKey made. kind tells apart what is
+// metered separately.
+func (a *Addresses) Allow(kind, key string) bool {
+	net48, ok := network48(key)
+	if ok && !a.far.Allow(kind+net48) {
+		return false
+	}
+	if a.near.Allow(kind + key) {
+		return true
+	}
+	if ok {
+		// One /64 that is over its limit does not use up that of its neighbours.
+		a.far.giveBack(kind + net48)
+	}
+	return false
+}
+
+func network48(key string) (string, bool) {
+	ip, _, err := net.ParseCIDR(key)
+	if err != nil {
+		return "", false
+	}
+	return ip.Mask(net.CIDRMask(48, 128)).String() + "/48", true
+}
+
 // AddressKey returns the rate-limit key for a client address. IPv4 addresses
 // (including IPv4-mapped IPv6) are keyed as-is; IPv6 addresses are aggregated
 // to their /64, because a single subscriber is routinely assigned a whole /64

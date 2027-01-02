@@ -15,8 +15,8 @@ const (
 )
 
 // nonceCache remembers the nonces of verified requests for at least ttl. Only
-// authentic requests get in, so nobody can fill it without a device of their
-// own (v1 §5.3, audit M1).
+// requests that verified under the stored key of a device get in, so nobody can
+// fill it without a device of their own (v1 §5.3, audit M1).
 type nonceCache struct {
 	mu    sync.Mutex
 	ttl   time.Duration

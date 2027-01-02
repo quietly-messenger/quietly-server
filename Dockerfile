@@ -13,7 +13,7 @@ COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/quietly-${COMPONENT} ./cmd/${COMPONENT} \
  && ln -s quietly-${COMPONENT} /out/quietly-app
 
-FROM alpine:3.20
+FROM alpine:3.24
 RUN adduser -D -u 10001 quietly \
  && install -d -o quietly -g quietly -m 0700 /var/lib/quietly/attachments
 # A new named volume takes over this directory with its owner.

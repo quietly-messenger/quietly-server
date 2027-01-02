@@ -167,10 +167,10 @@ func (c connections) DevicesRemoved(userID string, devices []uint16) {
 
 // Run does the periodic work until ctx ends.
 func (s *Server) Run(ctx context.Context) {
+	go s.waker.Run(ctx)
 	if err := s.blobs.Sweep(ctx); err != nil && ctx.Err() == nil {
 		slog.Warn("remove stray attachment files", "error", err)
 	}
-	go s.waker.Run(ctx)
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {

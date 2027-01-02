@@ -8,9 +8,11 @@
 package registry
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/quietly-messenger/quietly-crypto/account"
@@ -120,9 +122,10 @@ func invalid(format string, args ...any) error {
 }
 
 // checkDevices applies the operator's device limit, which may be lower than
-// the five that fit into a list.
-func (s *Service) checkDevices(l *account.List) error {
-	if n := len(l.Entries); n > s.cfg.MaxDevices {
+// the five that fit into a list. An account that has more, because the limit
+// was lowered, can still remove some or sign the same ones again.
+func (s *Service) checkDevices(cur, next *account.List) error {
+	if n := len(next.Entries); n > s.cfg.MaxDevices && n > len(cur.Entries) {
 		return wire.Errorf(wire.CodeDeviceLimitReached, "at most %d devices per account", s.cfg.MaxDevices)
 	}
 	return nil
@@ -162,8 +165,13 @@ type stored struct {
 	list *account.List
 }
 
+// hasRecord reports whether the account has a device with exactly this record.
+func (a *stored) hasRecord(id uint16, record []byte) bool {
+	return slices.ContainsFunc(a.Devices, func(d db.Device) bool { return d.ID == id && bytes.Equal(d.Record, record) })
+}
+
 func (s *Service) load(ctx context.Context, userID string) (*stored, error) {
-	id, err := s.store.IdentityByID(ctx, userID)
+	id, err := s.store.AccountWithDevices(ctx, userID)
 	if err != nil {
 		return nil, identityError(err)
 	}

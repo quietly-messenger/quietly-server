@@ -42,6 +42,7 @@ func TestBadValuesStopTheStart(t *testing.T) {
 		"SERVER_ADDR":             {"SERVER_ADDR": "8080"},
 		"DATABASE_URL":            {"DATABASE_URL": ""},
 		"SERVER_HOSTS: not set":   {"SERVER_HOSTS": ""},
+		"SERVER_HOSTS: not":       {"SERVER_HOSTS": " , "},
 		"SERVER_HOSTS":            {"SERVER_HOSTS": "https://chat.example.org"},
 		"POW_DIFFICULTY":          {"POW_DIFFICULTY": "27"},
 		"MAX_DEVICES_PER_ACCOUNT": {"MAX_DEVICES_PER_ACCOUNT": "six"},

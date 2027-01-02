@@ -7,10 +7,10 @@ For whoever runs the server. What the server can and cannot see is in [THREAT_MO
 **Names and TLS**
 
 - [ ] `SERVER_HOSTS` is the name that people type into the app, for example `chat.example.org`. It is part of every signature and of every account. **An account belongs to the name under which it was created**, so choose one and keep it. With several names, the first one appears in invites.
-- [ ] TLS 1.3 only, by a proxy in front ([`deploy/nginx`](../deploy/nginx)) or by the server itself (`TLS_CERT_FILE`, `TLS_KEY_FILE`).
+- [ ] TLS 1.3 only, by a proxy in front ([`deploy/nginx`](../deploy/nginx)) or by the server itself (`TLS_CERT_FILE`, `TLS_KEY_FILE`). The server notices a renewed certificate within a minute.
 - [ ] The key exchange holds against a later quantum computer:
       `openssl s_client -connect chat.example.org:443 -groups X25519MLKEM768 </dev/null` must connect (the `openssl` that asks has to be 3.5 or newer as well). nginx needs OpenSSL 3.5 or newer for it. The server's own TLS always offers it.
-- [ ] The server itself is not reachable without TLS. In Compose behind a proxy on the same machine: `SERVER_PORT=127.0.0.1:8080`.
+- [ ] The server itself is not reachable without TLS. Compose listens on `127.0.0.1:8080` only, for a proxy on the same machine. Set `SERVER_PORT=8080` only if the server does TLS itself.
 
 **Proxy**
 
@@ -18,6 +18,7 @@ For whoever runs the server. What the server can and cannot see is in [THREAT_MO
 - [ ] The proxy **replaces** `X-Forwarded-For` and does not append to it.
 - [ ] `/v2/wake` has a read timeout above 15 minutes. Otherwise locked phones lose their connection all the time.
 - [ ] `client_max_body_size` is at least `1m`.
+- [ ] The proxy passes on the name as the client wrote it, with the port: `proxy_set_header Host $http_host`.
 - [ ] Access logs are off or short-lived: a log with addresses and times is the metadata that the protocol tries not to collect. Never log request headers or bodies. Tokens, attachment ids and link ids travel in headers.
 
 **Who may register**
@@ -26,7 +27,7 @@ For whoever runs the server. What the server can and cannot see is in [THREAT_MO
 
 **Data**
 
-- [ ] PostgreSQL is not reachable from outside and has a password of its own (`POSTGRES_PASSWORD`, and the same in `DATABASE_URL`). On another machine, use `sslmode=verify-full`.
+- [ ] PostgreSQL is not reachable from outside and has a password of its own, not the default. `POSTGRES_PASSWORD` counts only when the volume is created. For an existing one, run `docker compose exec postgres psql -U quietly -c "\password quietly"`, which asks for the new password, and write it into `DATABASE_URL` and `POSTGRES_PASSWORD`. On another machine, use `sslmode=verify-full`.
 - [ ] `ATTACHMENT_TOTAL_MB` fits the disk with room to spare. Above it uploads are refused and messages go on. A disk that is full stops everything.
 - [ ] `ATTACHMENT_DIR` is used by one server process only.
 - [ ] Database backups exist, are encrypted, and are deleted after a while. They hold waiting messages in encrypted form, intro tokens and metadata. Leave the attachments out: they expire anyway.
@@ -48,13 +49,27 @@ There is no command to read, reset or take over an account. The server cannot do
 
 ## Restoring a backup
 
-Clients remember the newest device list that they have seen and refuse an older one. After restoring a database, accounts whose devices changed since the backup show an error until their owner changes something again. One-time keys that were used after the backup are handed out a second time. So restore only if there is no other way, and use a recent backup. Attachment files without a row in the database are removed at the next start.
+Restore only if there is no other way, and use a recent backup. An older database brings back things that were meant to be gone:
+
+- **Devices that somebody removed**, for instance because they were stolen. They can fetch messages again until the owner changes the device list.
+- **Accounts that were deleted**, and contact tokens that were ended.
+- **Invites that were used or revoked**, and the registration mode of that time.
+- One-time keys that were used since. They are handed out a second time.
+
+Clients remember the newest device list that they have seen and refuse an older one. An account whose list changed **once** since the backup works again after the next change by its owner. One whose list changed more often cannot be repaired, because the server accepts only the next version: its owner has to register a new account under another name. Lists also change every 30 days by themselves.
+
+So before the server is reachable again:
+
+1. `quietly-server admin registration closed`, then `admin invite list` and revoke what you do not know.
+2. Tell people to look through their devices in the app, and to remove again what they had removed.
+
+Attachment files without a row in the database are removed at the next start.
 
 ## Upgrading from a server with protocol v1
 
 v1 accounts cannot be carried over, and v1 apps stop working. Everybody registers again with a v2 app, so upgrade when that app is ready.
 
-1. **Backup:** `docker compose exec postgres pg_dump -U quietly -Fc quietly > before-v2.dump`
+1. **Backup:** `docker compose exec postgres pg_dump -U quietly -Fc quietly > ../before-v2.dump`. Keep it outside the repository, and delete it once you are sure.
 2. **Get the code** and add to `.env`:
    - `SERVER_HOSTS=chat.example.org`, your name without `https://`. The server does not start without it.
    - `POW_DIFFICULTY` may be at most 26.
@@ -66,4 +81,16 @@ v1 accounts cannot be carried over, and v1 apps stop working. Everybody register
 6. **Check:** `curl https://chat.example.org/v2/server` shows `"registration":"invite"`, and the command from the checklist connects with X25519MLKEM768.
 7. **Create the first invite:** `docker compose exec server quietly-server admin invite create`.
 
-**Going back:** `docker compose down`, check out the old version, restore the dump into an empty database, start. v2 accounts that were made in the meantime are lost then.
+**Going back:** v2 accounts that were made in the meantime are lost.
+
+```
+docker compose down
+git checkout <the old version>
+docker compose up -d postgres
+docker compose exec postgres dropdb -U quietly --force quietly
+docker compose exec postgres createdb -U quietly quietly
+docker compose exec -T postgres pg_restore -U quietly -d quietly < ../before-v2.dump
+docker compose up -d --build
+```
+
+and the old `.env` and proxy configuration.

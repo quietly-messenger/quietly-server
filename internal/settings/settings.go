@@ -243,7 +243,7 @@ func (r *reader) hosts(s *Settings) {
 		}
 		s.Hosts = append(s.Hosts, n)
 	}
-	if os.Getenv("SERVER_HOSTS") == "" {
+	if len(list("SERVER_HOSTS")) == 0 {
 		r.fail("SERVER_HOSTS", "not set; list the names clients use for this server, for example chat.example.org")
 	}
 }

@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"fmt"
 	"strconv"
 	"testing"
 	"time"
@@ -121,5 +122,34 @@ func TestAddressKeyAggregatesIPv6(t *testing.T) {
 	}
 	if got := AddressKey("not-an-ip"); got != "not-an-ip" {
 		t.Fatalf("non-IP key = %q", got)
+	}
+}
+
+// One subscriber with a /48 cannot get a bucket per /64, nor push out others.
+func TestAddressesOfOneSubscriber(t *testing.T) {
+	a := NewAddresses(0, 2, 100)
+	for range 2 {
+		if !a.Allow("", "198.51.100.1") {
+			t.Fatal("refused too early")
+		}
+	}
+	passed := 0
+	for i := range 1000 {
+		if a.Allow("", AddressKey(fmt.Sprintf("2001:db8:1:%x::1", i))) {
+			passed++
+		}
+	}
+	if passed != 2*wide {
+		t.Errorf("%d requests of one /48 passed", passed)
+	}
+	if a.Allow("", "198.51.100.1") {
+		t.Error("a used-up bucket was forgotten")
+	}
+	// Somebody over the limit of their /64 takes nothing from the neighbours.
+	for range 1000 {
+		a.Allow("", AddressKey("2001:db8:2:1::1"))
+	}
+	if !a.Allow("", AddressKey("2001:db8:2:2::1")) {
+		t.Error("the neighbour is refused")
 	}
 }

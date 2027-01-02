@@ -25,7 +25,13 @@ import (
 	"github.com/quietly-messenger/quietly-server/internal/wire"
 )
 
-const keySize = 32 // of ids, write keys and hashes
+const (
+	keySize = 32 // of ids, write keys and hashes
+
+	// emptyCounts is how long an upload without a single part takes one of the
+	// recipient's places. Otherwise a few requests would block them for a day.
+	emptyCounts = 30 * time.Minute
+)
 
 // Config holds the parameters of §17 that matter here.
 type Config struct {
@@ -109,7 +115,7 @@ func (s *Service) Create(ctx context.Context, addr string, token []byte, in *wir
 	expires := now.Add(s.cfg.TTL)
 	err := s.store.CreateAttachment(ctx, &db.Attachment{
 		IDHash: hash[:], UserID: in.Recipient, Size: in.Size, WriteHash: in.WriteHash,
-	}, now, now.Add(s.cfg.UnfinishedTTL), expires, s.cfg.MaxOpen, s.cfg.StoredBytes)
+	}, now, now.Add(s.cfg.UnfinishedTTL), now.Add(s.cfg.UnfinishedTTL-emptyCounts), expires, s.cfg.MaxOpen, s.cfg.StoredBytes)
 	if err != nil {
 		s.open.done(string(hash[:]))
 	}
@@ -130,8 +136,8 @@ func (s *Service) Create(ctx context.Context, addr string, token []byte, in *wir
 func (s *Service) charges(now time.Time, userID, addr string) []quota.Charge {
 	return []quota.Charge{
 		{Key: userID, Limit: s.cfg.DayBytes},
-		{Key: s.addrs.Key(now, userID, addr), Limit: quota.Share(s.cfg.DayBytes)},
-		{Key: s.addrs.Key(now, "", addr), Limit: s.cfg.AddrDayBytes},
+		s.addrs.Charge(now, userID, addr, quota.Share(s.cfg.DayBytes)),
+		s.addrs.Charge(now, "", addr, s.cfg.AddrDayBytes),
 	}
 }
 
@@ -180,26 +186,31 @@ func (s *Service) PutPart(ctx context.Context, addr string, h Handle, part, leng
 		return wire.Errorf(wire.CodeInvalidPayload, "part %d has %d bytes", part, n)
 	}
 	now := s.now()
-	if s.used.Load()+n > s.cfg.TotalBytes {
-		return storageFull()
-	}
-	// The whole part counts from the start, however slowly it comes in and
-	// whether or not it is ever finished.
-	if !s.bytes.Take(now, n, s.charges(now, a.UserID, addr)...) {
+	// Room is reserved before the bytes come, so that parts arriving at the same
+	// time cannot exceed the limits together. What does not come is given back.
+	charges := s.charges(now, a.UserID, addr)
+	if !s.bytes.Take(now, n, charges...) {
 		return wire.RateLimited(time.Hour, "too many bytes for this recipient today")
 	}
+	if s.used.Add(n) > s.cfg.TotalBytes {
+		s.used.Add(-n)
+		s.bytes.Return(now, n, charges...)
+		return storageFull()
+	}
+	var added int64
+	defer func() { s.used.Add(added - n) }()
 	start()
-	tmp, err := s.files.receive(body, n)
+	tmp, got, err := s.files.receive(body, n)
 	if err != nil {
+		s.bytes.Return(s.now(), n-min(got, n), charges...)
 		return receiveError(err, part, n)
 	}
 	// Gone if the part was placed.
 	defer func() { _ = os.Remove(tmp) }()
 
-	added, err := s.store.StorePart(ctx, a.IDHash, int(part), n, s.cfg.StoredBytes, s.now(), func() error {
+	added, err = s.store.StorePart(ctx, a.IDHash, int(part), n, s.cfg.StoredBytes, s.now(), func() error {
 		return s.files.place(tmp, a.IDHash, int(part))
 	})
-	s.used.Add(added)
 	switch {
 	case errors.Is(err, db.ErrNotFound):
 		return notFound()
@@ -327,43 +338,38 @@ func (s *Service) Open(ctx context.Context, id []byte) (*Content, error) {
 // Sweep removes the files of objects that the database does not know, as after
 // a crash or when an older backup of the database was restored.
 func (s *Service) Sweep(ctx context.Context) error {
-	return s.files.each(func(hash []byte) error {
+	return s.files.each(500, func(hashes [][]byte) error {
 		// An object has its row before it has files.
-		known, err := s.store.KnownAttachment(ctx, hash)
-		if err != nil || known {
-			return err
+		unknown, err := s.store.UnknownAttachments(ctx, hashes)
+		for _, h := range unknown {
+			err = errors.Join(err, s.files.remove(h))
 		}
-		return s.files.remove(hash)
+		return err
 	})
 }
 
 // Cleanup removes expired and abandoned objects.
 func (s *Service) Cleanup(ctx context.Context) error {
 	const batch = 100
+	var last []byte
 	for {
-		dead, err := s.store.DeadAttachments(ctx, s.now(), batch)
+		dead, err := s.store.DeadAttachments(ctx, s.now(), last, batch)
 		if err != nil {
 			return err
 		}
-		failed := 0
 		for _, h := range dead {
 			if err := s.remove(ctx, h); err != nil {
 				if ctx.Err() != nil {
 					return err
 				}
-				failed++
 				slog.Warn("remove an expired attachment", "error", err)
 			}
 		}
-		if len(dead) < batch || failed > 0 {
-			break
+		if len(dead) < batch {
+			return nil
 		}
+		last = dead[batch-1]
 	}
-	used, err := s.store.AttachmentBytes(ctx)
-	if err == nil {
-		s.used.Store(used)
-	}
-	return err
 }
 
 // openUploads counts unfinished uploads per source, in memory, so that one

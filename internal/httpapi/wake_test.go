@@ -51,13 +51,15 @@ func TestWakeSocket(t *testing.T) {
 	sock.Next("wake")
 	sock.Quiet(shortly)
 
-	// Nothing until the queue was drained: part of it is not enough.
+	// Nothing until the queue was drained, or the phone has stopped halfway.
 	all := bob.Fetch()
 	some := *all
 	some.Messages = all.Messages[:3]
 	bob.AckAll(&some)
 	testkit.To(bob, 4096).Send(t, s.URL).Want(t, 202, "")
 	sock.Quiet(shortly)
+	s.Exec(t, `UPDATE account_devices SET wake_next = now()`)
+	sock.Next("wake")
 	bob.AckAll(bob.Fetch())
 	// A reminder that is due for an empty queue is dropped.
 	s.Exec(t, `UPDATE account_devices SET wake_next = now()`)
@@ -139,16 +141,23 @@ func TestWakeForStrangers(t *testing.T) {
 	sock, _ := wakeSocket(t, bob)
 	testkit.Intro(t, bob, 4096).Send(t, s.URL).Want(t, 202, "")
 	sock.Next("wake")
-	// Once per hour, even if everything was read, and no reminders.
+	if n := s.Count(t, `SELECT count(*) FROM account_devices WHERE intro_wake_next IS NOT NULL OR wake_next IS NOT NULL`); n != 0 {
+		t.Error("a reminder is planned")
+	}
+	// Once per hour, even if everything was read, and the next one at its end.
 	bob.AckAll(bob.Fetch())
 	testkit.Intro(t, bob, 4096).Send(t, s.URL).Want(t, 202, "")
 	sock.Quiet(shortly)
-	if n := s.Count(t, `SELECT count(*) FROM account_devices WHERE intro_wake_next IS NOT NULL OR wake_next IS NOT NULL`); n != 0 {
-		t.Error("a reminder is planned")
+	if n := s.Count(t, `SELECT count(*) FROM account_devices WHERE intro_wake_next = intro_wake_last + interval '1 hour'`); n != 1 {
+		t.Error("no wake is planned for the end of the hour")
 	}
 	// Contacts are not held up by it.
 	testkit.To(bob, 4096).Send(t, s.URL).Want(t, 202, "")
 	sock.Next("wake")
+	s.Exec(t, `UPDATE account_devices SET intro_wake_last = intro_wake_last - interval '1 hour', intro_wake_next = intro_wake_next - interval '1 hour'`)
+	sock.Next("wake")
+	sock.Quiet(shortly)
+	bob.AckAll(bob.Fetch())
 	s.Exec(t, `UPDATE account_devices SET intro_wake_last = now() - interval '61 minutes'`)
 	testkit.Intro(t, bob, 4096).Send(t, s.URL).Want(t, 202, "")
 	sock.Next("wake")

@@ -4,6 +4,7 @@ package live
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -201,6 +202,14 @@ func (h *Hub) read(ctx context.Context, c *conn, k key) {
 	_ = alive()
 	c.ws.SetPongHandler(func(string) error { return alive() })
 	limit := ratelimit.New(framesPerSecond, frameBurst, 1)
+	pong := c.ws.PingHandler()
+	c.ws.SetPingHandler(func(payload string) error {
+		if !limit.Allow("") {
+			return errors.New("too many frames")
+		}
+		_ = alive()
+		return pong(payload)
+	})
 	for {
 		var f Frame
 		if err := c.ws.ReadJSON(&f); err != nil {
