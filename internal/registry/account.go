@@ -237,10 +237,14 @@ func (s *Service) State(ctx context.Context, c *reqauth.Caller, start uint64) (*
 	if err != nil {
 		return nil, versionError(err, "")
 	}
+	push, err := s.store.PushActive(ctx, db.DeviceKey{UserID: c.UserID, DeviceID: c.DeviceID})
+	if err != nil {
+		return nil, versionError(err, "")
+	}
 	return &wire.AccountState{
 		V: wire.Version, Username: a.Username,
 		IntroTokenVer: a.IntroTokenVer, ContactTokenVer: a.ContactTokenVer,
-		ListVersion: a.List.Version, StartCounter: before,
+		ListVersion: a.List.Version, StartCounter: before, PushActive: push,
 	}, nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/quietly-messenger/quietly-server/internal/db"
 	"github.com/quietly-messenger/quietly-server/internal/wire"
 )
 
@@ -74,4 +75,30 @@ func (a *API) websocket(w http.ResponseWriter, r *http.Request) {
 	a.hub.Serve(w, r, c.UserID, c.DeviceID, func(ctx context.Context) bool {
 		return a.registry.Listed(ctx, c.UserID, c.DeviceID)
 	})
+}
+
+func (a *API) putPush(w http.ResponseWriter, r *http.Request) {
+	c, q, err := a.auth.Authenticate(w, r, maxBody)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	var in wire.PutPush
+	if err := decode(q.Body(), &in); err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	active, err := a.wake.PutPush(r.Context(), db.DeviceKey{UserID: c.UserID, DeviceID: c.DeviceID}, &in)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	wire.WriteJSON(w, http.StatusOK, &wire.PushState{V: wire.Version, Active: active})
+}
+
+// wakeSocket serves a locked phone, which has no key to sign with (§14.3).
+func (a *API) wakeSocket(w http.ResponseWriter, r *http.Request) {
+	if err := a.wake.Serve(w, r, header(r, "X-Quietly-Wake-Token")); err != nil {
+		a.fail(w, r, err)
+	}
 }

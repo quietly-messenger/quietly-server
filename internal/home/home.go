@@ -24,6 +24,8 @@ import (
 	"github.com/quietly-messenger/quietly-server/internal/registry"
 	"github.com/quietly-messenger/quietly-server/internal/reqauth"
 	"github.com/quietly-messenger/quietly-server/internal/settings"
+	"github.com/quietly-messenger/quietly-server/internal/wake"
+	"github.com/quietly-messenger/quietly-server/internal/webpush"
 	"github.com/quietly-messenger/quietly-server/internal/wire"
 )
 
@@ -34,6 +36,7 @@ type Server struct {
 	store  *db.Store
 	hub    *live.Hub
 	blobs  *blobs.Service
+	waker  *wake.Service
 }
 
 // maxOpenUploads is how many uploads for one recipient may be unfinished at a
@@ -50,13 +53,33 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 		return nil, fmt.Errorf("read the server secret (are the migrations applied?): %w", err)
 	}
 
+	pushKey, err := webpush.NewKey()
+	if err == nil {
+		pushKey, err = store.PushKey(ctx, pushKey)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read the push key: %w", err)
+	}
+	sender, err := webpush.NewSender(pushKey, "https://"+cfg.Hosts[0], cfg.PushInsecureDev)
+	if err != nil {
+		return nil, err
+	}
+	waker := wake.New(store, sender, wake.Options{
+		Ping: cfg.WakePing, Idle: cfg.WakeIdle, AllowInsecureDev: cfg.PushInsecureDev, Scan: cfg.WakeScan,
+	})
+	arrived := func(e *wire.Envelope) {
+		if !e.Quiet {
+			waker.Arrived(e.Recipient.UserID, e.Recipient.DeviceID)
+		}
+	}
+
 	// The mailbox announces messages to the hub, and the hub acknowledges them
-	// at the mailbox.
+	// at the mailbox. What no connection takes wakes the device.
 	var box *mailbox.Service
 	hub := live.New(live.Options{Ping: cfg.WSPing, Idle: cfg.WSIdle},
 		func(ctx context.Context, userID string, deviceID uint16, ids []string, gap int64) error {
 			return box.Ack(ctx, userID, deviceID, ids, gap)
-		}, nil)
+		}, arrived)
 	box = mailbox.New(store, mailbox.Config{
 		TTL:              cfg.MessageTTL,
 		MaxJitter:        cfg.DeliveryJitter,
@@ -65,7 +88,13 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 		IntroQueueMax:    cfg.IntroQueueMax,
 		ContactPerMinute: cfg.ContactPerMinute,
 		ContactQueueMax:  cfg.ContactQueueMax,
-	}, func(userID string, deviceID uint16, e *wire.Envelope) { hub.Deliver(userID, deviceID, e) })
+		WakeGrace:        wake.Grace,
+		IntroWakePause:   wake.IntroPause,
+	}, func(userID string, deviceID uint16, e *wire.Envelope) {
+		if !hub.Deliver(userID, deviceID, e) {
+			arrived(e)
+		}
+	})
 
 	files, err := blobs.New(ctx, store, blobs.Config{
 		Dir:           cfg.AttachmentDir,
@@ -89,7 +118,7 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 		MaxDevices:   cfg.MaxDevices,
 		TokenOverlap: cfg.TokenOverlap,
 		UsernameHold: cfg.UsernameHold,
-	}, hub)
+	}, connections{hub, waker})
 	api := httpapi.New(httpapi.Options{
 		TrustedProxies:    cfg.TrustedProxies,
 		RequestsPerMinute: cfg.RequestsPerMinute,
@@ -104,11 +133,11 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 			AttTTLDays:       int(cfg.AttachmentTTL / (24 * time.Hour)),
 		},
 	}, httpapi.Services{
-		Auth: auth, Registry: reg, Mailbox: box, Hub: hub, Blobs: files,
+		Auth: auth, Registry: reg, Mailbox: box, Hub: hub, Blobs: files, Wake: waker,
 		Mode: func(ctx context.Context) (registry.Mode, error) { return registry.CurrentMode(ctx, store) },
 	})
 
-	s := &Server{Router: chi.NewRouter(), store: store, hub: hub, blobs: files}
+	s := &Server{Router: chi.NewRouter(), store: store, hub: hub, blobs: files, waker: waker}
 	api.Register(s.Router)
 	return s, nil
 }
@@ -117,13 +146,31 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.Router.ServeHTTP(w, r) }
 
 // Close ends the WebSocket connections, which an HTTP shutdown does not do.
-func (s *Server) Close() { s.hub.Close() }
+func (s *Server) Close() {
+	s.hub.Close()
+	s.waker.Close()
+}
+
+// connections passes changes of an account on to both kinds of sockets.
+type connections struct {
+	*live.Hub
+	waker *wake.Service
+}
+
+// DevicesRemoved implements registry.Events.
+func (c connections) DevicesRemoved(userID string, devices []uint16) {
+	c.Hub.DevicesRemoved(userID, devices)
+	for _, id := range devices {
+		c.waker.Drop(userID, id)
+	}
+}
 
 // Run does the periodic work until ctx ends.
 func (s *Server) Run(ctx context.Context) {
 	if err := s.blobs.Sweep(ctx); err != nil && ctx.Err() == nil {
 		slog.Warn("remove stray attachment files", "error", err)
 	}
+	go s.waker.Run(ctx)
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {

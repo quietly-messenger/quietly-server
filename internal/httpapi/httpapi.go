@@ -17,11 +17,13 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/quietly-messenger/quietly-server/internal/blobs"
+	"github.com/quietly-messenger/quietly-server/internal/db"
 	"github.com/quietly-messenger/quietly-server/internal/live"
 	"github.com/quietly-messenger/quietly-server/internal/mailbox"
 	"github.com/quietly-messenger/quietly-server/internal/ratelimit"
 	"github.com/quietly-messenger/quietly-server/internal/registry"
 	"github.com/quietly-messenger/quietly-server/internal/reqauth"
+	"github.com/quietly-messenger/quietly-server/internal/wake"
 	"github.com/quietly-messenger/quietly-server/internal/wire"
 )
 
@@ -52,6 +54,7 @@ type Services struct {
 	Mailbox  *mailbox.Service
 	Hub      *live.Hub
 	Blobs    *blobs.Service
+	Wake     *wake.Service
 	Mode     func(context.Context) (registry.Mode, error)
 }
 
@@ -63,6 +66,7 @@ type API struct {
 	mailbox  *mailbox.Service
 	hub      *live.Hub
 	blobs    *blobs.Service
+	wake     *wake.Service
 	mode     func(context.Context) (registry.Mode, error)
 	requests *ratelimit.Limiter
 	lookups  *ratelimit.Limiter
@@ -72,7 +76,7 @@ type API struct {
 // New builds the API.
 func New(opts Options, s Services) *API {
 	return &API{
-		opts: opts, auth: s.Auth, registry: s.Registry, mailbox: s.Mailbox, hub: s.Hub, blobs: s.Blobs, mode: s.Mode,
+		opts: opts, auth: s.Auth, registry: s.Registry, mailbox: s.Mailbox, hub: s.Hub, blobs: s.Blobs, wake: s.Wake, mode: s.Mode,
 		requests: ratelimit.New(float64(opts.RequestsPerMinute)/60, opts.RequestsPerMinute, trackedAddresses),
 		lookups:  ratelimit.New(float64(opts.LookupsPerHour)/3600, opts.LookupsPerHour, trackedAddresses),
 		parts:    ratelimit.New(partsPerMinute/60.0, partsPerMinute, trackedAddresses),
@@ -123,6 +127,12 @@ func (a *API) routes(r chi.Router) {
 		return a.mailbox.Ack(ctx, c.UserID, c.DeviceID, in.IDs, in.Gap)
 	}))
 	r.Get("/ws", a.websocket)
+
+	r.Put("/devices/self/wake", device(a, func(ctx context.Context, c *reqauth.Caller, in *wire.PutWake) error {
+		return a.wake.PutWake(ctx, db.DeviceKey{UserID: c.UserID, DeviceID: c.DeviceID}, in.Hash)
+	}))
+	r.Put("/devices/self/push", a.putPush)
+	r.Get("/wake", a.wakeSocket)
 
 	// Not signed either, for the same reason as messages (§10.2).
 	r.Post("/attachments", a.createAttachment)
@@ -203,6 +213,7 @@ func (a *API) serverInfo(w http.ResponseWriter, r *http.Request) {
 	wire.WriteJSON(w, http.StatusOK, &wire.ServerInfo{
 		V: wire.Version, Suites: []uint16{wire.Suite}, Registration: string(mode),
 		Pow: *params, Limits: a.opts.Limits, ServerTime: time.Now().UnixMilli(),
+		VAPIDKey: a.wake.PushKey(),
 	})
 }
 

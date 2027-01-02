@@ -10,7 +10,7 @@ func setenv(t *testing.T, env map[string]string) {
 	base := map[string]string{
 		"SERVER_ADDR": "0.0.0.0:8080", "DATABASE_URL": "postgresql://x", "SERVER_HOSTS": "chat.example.org",
 		"ATTACHMENT_DIR": "/var/lib/quietly/attachments", "ATTACHMENT_TTL_DAYS": "", "MESSAGE_TTL_DAYS": "", "ATTACHMENT_TOTAL_MB": "",
-		"LOG_LEVEL": "", "POW_DIFFICULTY": "", "TRUSTED_PROXIES": "", "V1_TEST_ROUTES": "", "MAX_DEVICES_PER_ACCOUNT": "",
+		"LOG_LEVEL": "", "POW_DIFFICULTY": "", "TRUSTED_PROXIES": "", "V1_TEST_ROUTES": "", "PUSH_ALLOW_INSECURE_DEV": "", "MAX_DEVICES_PER_ACCOUNT": "",
 	}
 	for k, v := range env {
 		base[k] = v
@@ -58,9 +58,10 @@ func TestBadValuesStopTheStart(t *testing.T) {
 	}
 }
 
-// v1 has known weaknesses and hands its tokens to anyone, so it must be
-// impossible to offer it to the network.
-func TestV1OnlyOnLoopback(t *testing.T) {
+// v1 has known weaknesses and hands its tokens to anyone, and local push
+// endpoints open the server's own network, so it must be impossible to offer
+// either to the outside.
+func TestTestSettingsOnlyOnLoopback(t *testing.T) {
 	for addr, ok := range map[string]bool{
 		"127.0.0.1:8080": true, "localhost:8080": true, "[::1]:8080": true,
 		"0.0.0.0:8080": false, ":8080": false, "[::]:8080": false, "192.168.1.5:8080": false, "203.0.113.5:8080": false,
@@ -68,6 +69,10 @@ func TestV1OnlyOnLoopback(t *testing.T) {
 		setenv(t, map[string]string{"SERVER_ADDR": addr, "V1_TEST_ROUTES": "true"})
 		if _, err := Load(); (err == nil) != ok {
 			t.Errorf("%s: %v", addr, err)
+		}
+		setenv(t, map[string]string{"SERVER_ADDR": addr, "PUSH_ALLOW_INSECURE_DEV": "true"})
+		if _, err := Load(); (err == nil) != ok {
+			t.Errorf("local push on %s: %v", addr, err)
 		}
 	}
 }

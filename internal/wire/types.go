@@ -65,6 +65,7 @@ type ServerInfo struct {
 	Registration string    `json:"registration"`
 	Pow          PowParams `json:"pow"`
 	Limits       Limits    `json:"limits"`
+	VAPIDKey     Bytes     `json:"vapid_key"`
 	ServerTime   int64     `json:"server_time"`
 }
 
@@ -205,6 +206,9 @@ type AccountState struct {
 	ListVersion     uint32 `json:"device_list_version"`
 	// StartCounter is the highest value stored before this request.
 	StartCounter uint64 `json:"start_counter"`
+	// PushActive says whether the server uses the push endpoint of this device.
+	// It forgets endpoints that the provider does not know any more.
+	PushActive bool `json:"push_active"`
 }
 
 // Restore is POST /v2/account/restore (§3.5). Record and the manifest fields
@@ -324,6 +328,34 @@ type AttachmentParts struct {
 	Have     []int  `json:"have"`
 	Complete bool   `json:"complete"`
 }
+
+// PutWake is PUT /v2/devices/self/wake. Without a hash it removes the token.
+type PutWake struct {
+	V    string `json:"v"`
+	Hash Bytes  `json:"hash"`
+}
+
+// PutPush is PUT /v2/devices/self/push. Without an endpoint it removes the
+// subscription. Activation is the value that came through the endpoint.
+type PutPush struct {
+	V          string  `json:"v"`
+	Endpoint   *string `json:"endpoint"`
+	P256DH     Bytes   `json:"p256dh"`
+	Auth       Bytes   `json:"auth"`
+	Activation Bytes   `json:"activation,omitempty"`
+}
+
+// PushState is the response to PUT /v2/devices/self/push.
+type PushState struct {
+	V      string `json:"v"`
+	Active bool   `json:"active"`
+}
+
+// ProtocolVersion implements Versioned.
+func (r *PutWake) ProtocolVersion() string { return r.V }
+
+// ProtocolVersion implements Versioned.
+func (r *PutPush) ProtocolVersion() string { return r.V }
 
 // ProtocolVersion implements Versioned.
 func (r *CreateAttachment) ProtocolVersion() string { return r.V }

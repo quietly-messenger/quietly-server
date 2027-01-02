@@ -46,6 +46,10 @@ func Settings() *settings.Settings {
 		AttachmentAllBytes:  20 << 30,
 		WSPing:              time.Second,
 		WSIdle:              3 * time.Second,
+		WakePing:            time.Second,
+		WakeIdle:            3 * time.Second,
+		WakeScan:            50 * time.Millisecond,
+		PushInsecureDev:     true,
 		RequestsPerMinute:   1_000_000,
 		LookupsPerHour:      1_000_000,
 	}
@@ -71,6 +75,8 @@ func Start(t testing.TB, change func(*settings.Settings)) *Server {
 	ts.Config.Handler = srv
 	ts.Start()
 	t.Cleanup(ts.Close)
+	t.Cleanup(srv.Close)
+	go srv.Run(ctx)
 	s := &Server{URL: ts.URL, Pool: pool, Store: db.New(pool), Home: srv, Files: cfg.AttachmentDir}
 	if err := s.Store.SetRegistrationMode(ctx, "open"); err != nil {
 		t.Fatal(err)

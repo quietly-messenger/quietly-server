@@ -47,6 +47,7 @@ signed manifest  "manifest": b64, "manifest_sig": b64(3373), "one_time_prekeys":
   "pow": { "challenge": "b64(56)", "bits": 20, "window_ms": 300000 },
   "limits": { "max_devices_per_account": 5, "token_overlap_days": 7, "message_ttl_days": 30, "intro_pow_bits": 18,
               "att_max_bytes": 104857600, "att_part_bytes": 524288, "att_ttl_days": 45 },
+  "vapid_key": "b64(65)",
   "server_time": 1798800000000 }
 ```
 
@@ -117,10 +118,12 @@ Both tokens have versions, and the same rule holds for both: exactly one higher,
 
 ```json
 { "v": "quietly/2", "username": "alice", "intro_token_ver": 1, "contact_token_ver": 1,
-  "device_list_version": 1, "start_counter": 6 }
+  "device_list_version": 1, "start_counter": 6, "push_active": true }
 ```
 
 `start` is the start counter of §14.2 and may be left out. `start_counter` in the answer is the highest value stored **before** this request. Raise the counter before every attempt and not only once per start: after a lost answer, the same value would look like a restored copy.
+
+`push_active` says whether the server uses the push endpoint of this device. It forgets endpoints that the provider does not know any more, and then the app has to register again.
 
 ### `POST /v2/account/restore`
 
@@ -179,6 +182,28 @@ Signed like any `GET`. JSON text frames:
 | client | `{ "type": "ack", "ids": [ … ], "gap": 3 }`, `{ "type": "ping" }` |
 
 Nothing is pushed on connecting: connect first, then fetch the queue. The server pings every 30 seconds and closes a connection that is silent for 90. A device has one connection; a new one replaces the old. A connection that cannot keep up is closed.
+
+## Waking a locked phone
+
+### `PUT /v2/devices/self/wake`
+
+`{ "v", "hash": "b64(32)" }`, the SHA-256 of a wake token of 32 random bytes. `null` or no `hash` removes the token. Replacing or removing it closes the wake socket.
+
+### `GET /v2/wake`
+
+WebSocket with the header `X-Quietly-Wake-Token: <b64(32)>`, the token itself. `forbidden` if it is unknown. The only frame is the text `{"type":"wake"}`. The server pings every 4 minutes and closes a connection that is silent for 15; answer its pings, which WebSocket libraries do by themselves, and send nothing else.
+
+A wake comes for the first message that is not quiet, then after 15 minutes, 1 hour and 6 hours as long as such a message waits. The next cycle begins with the first message after all of them were **acknowledged**. For messages with the intro token there is at most one wake per hour. The server pings right after a wake; if no pong comes, it repeats the wake when the socket is opened again. So a wake may come twice and is never lost with a dead connection. A device that is connected to `/v2/ws` is woken only if it does not acknowledge a message within 30 seconds.
+
+### `PUT /v2/devices/self/push`
+
+```json
+{ "v": "quietly/2", "endpoint": "https://…", "p256dh": "b64(65)", "auth": "b64(16)" }
+```
+
+`200`: `{ "v", "active": false }`. Register with the distributor using `vapid_key` from `GET /v2/server`. The server sends `{"type":"activate","value":"b64(32)"}` to the endpoint. Repeat the request with `"activation": "<that value>"` in addition, and the answer is `"active": true`. From then on the endpoint gets `{"type":"wake"}` and no wake socket is needed. Repeating the request without `activation` sends a new value as long as the subscription is not active; ten times per hour at most.
+
+`"endpoint": null` removes the subscription. `conflict`: this is not the value that was sent last, or it belongs to another subscription.
 
 ## Attachments
 

@@ -57,6 +57,10 @@ type Config struct {
 	IntroQueueMax    int
 	ContactPerMinute int
 	ContactQueueMax  int
+
+	// When a device that does not acknowledge a message is woken (§14.3).
+	WakeGrace      time.Duration
+	IntroWakePause time.Duration
 }
 
 // Deliver is called once for each stored message when it becomes visible.
@@ -190,7 +194,7 @@ func (s *Service) Submit(ctx context.Context, addr string, token []byte, in *wir
 		return nil, err
 	}
 
-	stored, err := s.store.Enqueue(ctx, e, limit, hash, remember)
+	stored, err := s.store.Enqueue(ctx, e, limit, db.Wake{At: e.NotBefore.Add(s.cfg.WakeGrace), IntroPause: s.cfg.IntroWakePause}, hash, remember)
 	switch {
 	case errors.Is(err, db.ErrNotFound):
 		return nil, rejected()

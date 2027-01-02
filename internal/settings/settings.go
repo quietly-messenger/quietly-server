@@ -61,6 +61,14 @@ type Settings struct {
 	WSPing time.Duration
 	WSIdle time.Duration
 
+	WakePing time.Duration // on the wake socket
+	WakeIdle time.Duration
+	// WakeScan is how often the server looks for due wakes. Not a setting.
+	WakeScan time.Duration
+	// PushInsecureDev accepts push endpoints on plain HTTP and local addresses.
+	// It works only on a loopback address.
+	PushInsecureDev bool
+
 	RequestsPerMinute int
 	LookupsPerHour    int // each kind of first-contact lookup, per address
 
@@ -161,6 +169,11 @@ func Load() (*Settings, error) {
 		WSPing: time.Duration(r.number("WS_PING_INTERVAL_S", 30, 1, 3600)) * time.Second,
 		WSIdle: time.Duration(r.number("WS_IDLE_TIMEOUT_S", 90, 2, 7200)) * time.Second,
 
+		WakePing:        time.Duration(r.number("WAKE_PING_INTERVAL_S", 240, 1, 3600)) * time.Second,
+		WakeIdle:        time.Duration(r.number("WAKE_IDLE_TIMEOUT_S", 900, 2, 7200)) * time.Second,
+		WakeScan:        5 * time.Second,
+		PushInsecureDev: r.flag("PUSH_ALLOW_INSECURE_DEV"),
+
 		RequestsPerMinute: r.number("REQUESTS_PER_MINUTE", 120, 1, 1_000_000),
 		LookupsPerHour:    r.number("BUNDLE_FETCH_PER_HOUR", 60, 1, 1_000_000),
 
@@ -172,6 +185,9 @@ func Load() (*Settings, error) {
 	r.level(s)
 	if s.WSIdle <= s.WSPing {
 		r.fail("WS_IDLE_TIMEOUT_S", "must be longer than WS_PING_INTERVAL_S")
+	}
+	if s.WakeIdle <= s.WakePing {
+		r.fail("WAKE_IDLE_TIMEOUT_S", "must be longer than WAKE_PING_INTERVAL_S")
 	}
 	// A message that waited until its last day may point to an attachment that
 	// was uploaded just before it.
@@ -197,6 +213,9 @@ func (r *reader) addr(s *Settings) {
 	}
 	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
 		r.fail("SERVER_ADDR", "port must be a number from 1 to 65535")
+	}
+	if s.PushInsecureDev && !loopback(host) {
+		r.fail("PUSH_ALLOW_INSECURE_DEV", "for local tests only: SERVER_ADDR must be a loopback address such as 127.0.0.1:8080")
 	}
 	if s.V1TestRoutes && !loopback(host) {
 		r.fail("V1_TEST_ROUTES", "protocol v1 is for local tests only: SERVER_ADDR must be a loopback address such as 127.0.0.1:8080")
