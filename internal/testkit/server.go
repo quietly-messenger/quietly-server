@@ -18,28 +18,36 @@ type Server struct {
 	URL   string
 	Pool  *pgxpool.Pool
 	Store *db.Store
+	Home  *home.Server
+	Files string // the attachment directory
 }
 
 // Settings are the defaults with cheap proofs of work and generous limits for
 // requests, since all test clients share one address.
 func Settings() *settings.Settings {
 	return &settings.Settings{
-		AuthSkew:          time.Minute,
-		PowBits:           4,
-		PowWindow:         5 * time.Minute,
-		MaxDevices:        5,
-		TokenOverlap:      7 * 24 * time.Hour,
-		UsernameHold:      30 * 24 * time.Hour,
-		MessageTTL:        30 * 24 * time.Hour,
-		IntroPowBits:      4,
-		IntroPerHour:      120,
-		IntroQueueMax:     200,
-		ContactPerMinute:  300,
-		ContactQueueMax:   5000,
-		WSPing:            time.Second,
-		WSIdle:            3 * time.Second,
-		RequestsPerMinute: 1_000_000,
-		LookupsPerHour:    1_000_000,
+		AuthSkew:            time.Minute,
+		PowBits:             4,
+		PowWindow:           5 * time.Minute,
+		MaxDevices:          5,
+		TokenOverlap:        7 * 24 * time.Hour,
+		UsernameHold:        30 * 24 * time.Hour,
+		MessageTTL:          30 * 24 * time.Hour,
+		IntroPowBits:        4,
+		IntroPerHour:        120,
+		IntroQueueMax:       200,
+		ContactPerMinute:    300,
+		ContactQueueMax:     5000,
+		AttachmentTTL:       45 * 24 * time.Hour,
+		AttachmentUploadTTL: 24 * time.Hour,
+		AttachmentDayBytes:  2 << 30,
+		AttachmentLiveBytes: 5 << 30,
+		AttachmentAddrBytes: 2 << 30,
+		AttachmentAllBytes:  20 << 30,
+		WSPing:              time.Second,
+		WSIdle:              3 * time.Second,
+		RequestsPerMinute:   1_000_000,
+		LookupsPerHour:      1_000_000,
 	}
 }
 
@@ -48,6 +56,7 @@ func Start(t testing.TB, change func(*settings.Settings)) *Server {
 	t.Helper()
 	pool := Pool(t)
 	cfg := Settings()
+	cfg.AttachmentDir = t.TempDir()
 	ts := httptest.NewUnstartedServer(nil)
 	cfg.Hosts = []string{ts.Listener.Addr().String()}
 	if change != nil {
@@ -62,7 +71,7 @@ func Start(t testing.TB, change func(*settings.Settings)) *Server {
 	ts.Config.Handler = srv
 	ts.Start()
 	t.Cleanup(ts.Close)
-	s := &Server{URL: ts.URL, Pool: pool, Store: db.New(pool)}
+	s := &Server{URL: ts.URL, Pool: pool, Store: db.New(pool), Home: srv, Files: cfg.AttachmentDir}
 	if err := s.Store.SetRegistrationMode(ctx, "open"); err != nil {
 		t.Fatal(err)
 	}

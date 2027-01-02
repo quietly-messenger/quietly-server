@@ -342,6 +342,12 @@ func (s *Store) DeleteAccount(ctx context.Context, userID string, expectAIK []by
 		if _, err := tx.Exec(ctx, `DELETE FROM accounts WHERE user_id = $1`, userID); err != nil {
 			return err
 		}
+		// The files go with the next clean-up; until then nobody can read them.
+		if _, err := tx.Exec(ctx, `
+			UPDATE attachments SET upload_until = now() - interval '1 second', expires_at = now() - interval '1 second'
+			WHERE user_id = $1`, userID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO deleted_accounts (user_id, statement_ts, statement) VALUES ($1,$2,$3)`,
 			userID, statementTS, statement); err != nil {

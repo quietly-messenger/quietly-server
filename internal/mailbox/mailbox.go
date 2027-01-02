@@ -110,12 +110,23 @@ func tier(r *db.Recipient, token []byte) string {
 	return ""
 }
 
-// Authorize returns the tier of a delivery token for a device.
-func (s *Service) authorize(ctx context.Context, to wire.Recipient, token []byte) (string, error) {
-	if _, err := account.ParseUserID(to.UserID); err != nil || len(token) != tokenSize || to.DeviceID == 0 {
+// CheckContact succeeds if token is a valid contact token of the account.
+// Otherwise it gives the one answer of every recipient-side failure.
+func (s *Service) CheckContact(ctx context.Context, userID string, token []byte) error {
+	t, err := s.authorize(ctx, userID, 0, token)
+	if err == nil && t != wire.TierContact {
+		err = rejected()
+	}
+	return err
+}
+
+// authorize returns the tier of a delivery token for a device, or for the
+// account if deviceID is 0.
+func (s *Service) authorize(ctx context.Context, userID string, deviceID uint16, token []byte) (string, error) {
+	if _, err := account.ParseUserID(userID); err != nil || len(token) != tokenSize {
 		return "", rejected()
 	}
-	r, err := s.store.Recipient(ctx, to.UserID, to.DeviceID, s.now())
+	r, err := s.store.Recipient(ctx, userID, deviceID, s.now())
 	if errors.Is(err, db.ErrNotFound) {
 		r = &db.Recipient{IntroToken: make([]byte, tokenSize-1), ContactHashes: [][]byte{make([]byte, tokenSize)}}
 	} else if err != nil {
@@ -140,7 +151,10 @@ func (s *Service) Submit(ctx context.Context, addr string, token []byte, in *wir
 	if !bucket(len(in.Sealed)) {
 		return nil, wire.Errorf(wire.CodeInvalidPayload, "sealed blob does not have one of the padded sizes")
 	}
-	t, err := s.authorize(ctx, in.Recipient, token)
+	if in.Recipient.DeviceID == 0 {
+		return nil, rejected()
+	}
+	t, err := s.authorize(ctx, in.Recipient.UserID, in.Recipient.DeviceID, token)
 	if err != nil {
 		return nil, err
 	}

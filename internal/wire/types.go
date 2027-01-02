@@ -81,6 +81,9 @@ type Limits struct {
 	TokenOverlapDays int `json:"token_overlap_days"`
 	MessageTTLDays   int `json:"message_ttl_days"`
 	IntroPowBits     int `json:"intro_pow_bits"`
+	AttMaxBytes      int `json:"att_max_bytes"`
+	AttPartBytes     int `json:"att_part_bytes"`
+	AttTTLDays       int `json:"att_ttl_days"`
 }
 
 // Pow is the solved registration proof of work.
@@ -295,6 +298,35 @@ type AckMessages struct {
 	IDs []string `json:"ids"`
 	Gap int64    `json:"gap,omitempty"`
 }
+
+// CreateAttachment is POST /v2/attachments (§10.2).
+type CreateAttachment struct {
+	V         string `json:"v"`
+	Recipient string `json:"recipient"`
+	Size      int64  `json:"size"`
+	WriteHash Bytes  `json:"write_hash"`
+}
+
+// AttachmentCreated is the 201 of POST /v2/attachments.
+type AttachmentCreated struct {
+	V         string `json:"v"`
+	ID        Bytes  `json:"id"`
+	Parts     int    `json:"parts"`
+	PartBytes int    `json:"part_bytes"`
+	ExpiresAt int64  `json:"expires_at"`
+}
+
+// AttachmentParts is the response to GET /v2/attachments/parts.
+type AttachmentParts struct {
+	V        string `json:"v"`
+	Size     int64  `json:"size"`
+	Parts    int    `json:"parts"`
+	Have     []int  `json:"have"`
+	Complete bool   `json:"complete"`
+}
+
+// ProtocolVersion implements Versioned.
+func (r *CreateAttachment) ProtocolVersion() string { return r.V }
 
 // ProtocolVersion implements Versioned.
 func (r *SubmitMessage) ProtocolVersion() string { return r.V }

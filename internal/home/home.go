@@ -5,6 +5,7 @@ package home
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,9 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/quietly-messenger/quietly-crypto/attachment"
+
+	"github.com/quietly-messenger/quietly-server/internal/blobs"
 	"github.com/quietly-messenger/quietly-server/internal/db"
 	"github.com/quietly-messenger/quietly-server/internal/httpapi"
 	"github.com/quietly-messenger/quietly-server/internal/live"
@@ -29,7 +33,12 @@ type Server struct {
 	Router chi.Router
 	store  *db.Store
 	hub    *live.Hub
+	blobs  *blobs.Service
 }
+
+// maxOpenUploads is how many uploads for one recipient may be unfinished at a
+// time. The specification asks for a limit and names no number.
+const maxOpenUploads = 40
 
 // New builds a server on a migrated database.
 func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Server, error) {
@@ -58,6 +67,20 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 		ContactQueueMax:  cfg.ContactQueueMax,
 	}, func(userID string, deviceID uint16, e *wire.Envelope) { hub.Deliver(userID, deviceID, e) })
 
+	files, err := blobs.New(ctx, store, blobs.Config{
+		Dir:           cfg.AttachmentDir,
+		TTL:           cfg.AttachmentTTL,
+		UnfinishedTTL: cfg.AttachmentUploadTTL,
+		MaxOpen:       maxOpenUploads,
+		DayBytes:      cfg.AttachmentDayBytes,
+		StoredBytes:   cfg.AttachmentLiveBytes,
+		AddrDayBytes:  cfg.AttachmentAddrBytes,
+		TotalBytes:    cfg.AttachmentAllBytes,
+	}, box.CheckContact)
+	if err != nil {
+		return nil, err
+	}
+
 	auth := reqauth.New(store, cfg.Hosts, cfg.AuthSkew)
 	reg := registry.New(store, auth, registry.Config{
 		PowSecret:    secret,
@@ -76,13 +99,16 @@ func New(ctx context.Context, cfg *settings.Settings, pool *pgxpool.Pool) (*Serv
 			TokenOverlapDays: int(cfg.TokenOverlap / (24 * time.Hour)),
 			MessageTTLDays:   int(cfg.MessageTTL / (24 * time.Hour)),
 			IntroPowBits:     cfg.IntroPowBits,
+			AttMaxBytes:      attachment.MaxObjectSize,
+			AttPartBytes:     attachment.PartSize,
+			AttTTLDays:       int(cfg.AttachmentTTL / (24 * time.Hour)),
 		},
 	}, httpapi.Services{
-		Auth: auth, Registry: reg, Mailbox: box, Hub: hub,
+		Auth: auth, Registry: reg, Mailbox: box, Hub: hub, Blobs: files,
 		Mode: func(ctx context.Context) (registry.Mode, error) { return registry.CurrentMode(ctx, store) },
 	})
 
-	s := &Server{Router: chi.NewRouter(), store: store, hub: hub}
+	s := &Server{Router: chi.NewRouter(), store: store, hub: hub, blobs: files}
 	api.Register(s.Router)
 	return s, nil
 }
@@ -95,10 +121,13 @@ func (s *Server) Close() { s.hub.Close() }
 
 // Run does the periodic work until ctx ends.
 func (s *Server) Run(ctx context.Context) {
+	if err := s.blobs.Sweep(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("remove stray attachment files", "error", err)
+	}
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {
-		if err := s.store.Cleanup(ctx, time.Now()); err != nil && ctx.Err() == nil {
+		if err := s.Tidy(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("cleanup", "error", err)
 		}
 		select {
@@ -107,4 +136,9 @@ func (s *Server) Run(ctx context.Context) {
 		case <-t.C:
 		}
 	}
+}
+
+// Tidy removes what has expired.
+func (s *Server) Tidy(ctx context.Context) error {
+	return errors.Join(s.store.Cleanup(ctx, time.Now()), s.blobs.Cleanup(ctx))
 }

@@ -581,21 +581,13 @@ func TestDeleteAccount(t *testing.T) {
 	s := testkit.Start(t, nil)
 	p := testkit.Register(t, s.URL, "alice")
 	a := p.Acc
-	statement := func(key *cryptocore.CompositePrivateKey, at time.Time) *wire.DeleteAccount {
-		ts := uint64(at.UnixMilli())
-		sig, err := account.SignDelete(key, a.ID, ts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return &wire.DeleteAccount{V: wire.Version, DeleteStatement: wire.DeleteStatement{TimestampMs: ts, Sig: sig}}
-	}
 	foreign, err := cryptocore.GenerateCompositeKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.Call(http.MethodDelete, "/v2/account", statement(foreign, time.Now())).Want(t, 401, wire.CodeSignatureInvalid)
-	p.Call(http.MethodDelete, "/v2/account", statement(a.AIK, time.Now().Add(-time.Hour))).Want(t, 401, wire.CodeTimestampOutOfWindow)
-	good := statement(a.AIK, time.Now())
+	p.Call(http.MethodDelete, "/v2/account", a.DeleteStatement(t, foreign, time.Now())).Want(t, 401, wire.CodeSignatureInvalid)
+	p.Call(http.MethodDelete, "/v2/account", a.DeleteStatement(t, a.AIK, time.Now().Add(-time.Hour))).Want(t, 401, wire.CodeTimestampOutOfWindow)
+	good := a.DeleteStatement(t, a.AIK, time.Now())
 	p.Call(http.MethodDelete, "/v2/account", good).Want(t, 204, "")
 
 	// The other devices get the signed statement and can check it themselves.
